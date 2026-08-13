@@ -20,16 +20,16 @@ from abc import ABC, abstractmethod
 from typing import Literal
 
 from numpy import complex64, float64, uint8, zeros, \
-     int64, concatenate, full, zeros_like, repeat, sin, cos, complex128, pad
-from numpy.random import Generator, PCG64, SeedSequence
+     int64, concatenate, full, zeros_like, repeat, complex128, pad, sqrt, mean, ceil
+from numpy.random import SeedSequence
 from numpy.typing import NDArray
 
 from scipy.signal import bessel, sosfilt, sosfilt_zi
 
+from .transciever_devices import RealisticTETRADAC, RealisticTETRAQuadratureMixer
 from .tx_rx_utilities import power_ramping_float, \
     power_ramping_quantized, assert_tail_is_zero, oversample_data_quantized, oversample_data_float, \
-    dsp_fir_i_q_stream_convolve, OPENTETRAPHYMAC_HW_DAC_BIT_NUMBER, q17_rounding, NUMBER_OF_FRACTIONAL_BITS, \
-    OPENTETRAPHYMAC_TX_HW_SSB_MASK
+    OPENTETRAPHYMAC_TX_HW_SSB_MASK, DSPsymmetricFilterStage
 
 
 from .constants import SUBSLOT_BIT_LENGTH, TX_BB_SAMPLING_FACTOR, TRANSMIT_SIMULATION_SAMPLING_FACTOR, \
@@ -37,7 +37,7 @@ from .constants import SUBSLOT_BIT_LENGTH, TX_BB_SAMPLING_FACTOR, TRANSMIT_SIMUL
                        TX_HALFBAND1_Q17_COEFFICIENTS, TX_HALFBAND2_FLOAT_COEFFICIENTS, \
                        TX_HALFBAND2_Q17_COEFFICIENTS, TX_HALFBAND3_FLOAT_COEFFICIENTS, \
                        TX_HALFBAND3_Q17_COEFFICIENTS, TX_LPF_FLOAT_COEFFICIENTS, TX_LPF_Q17_COEFFICIENTS, \
-                       TX_RRC_FLOAT_COEFFICIENTS, TX_RRC_Q17_COEFFICIENTS
+                       TX_RRC_FLOAT_COEFFICIENTS, TX_RRC_Q17_COEFFICIENTS, TETRA_SYMBOL_RATE
 from .modulation import dqpsk_modulator
 from .impairments import PhaseNoiseSimulator
 
@@ -71,40 +71,37 @@ class RFTransmitter(ABC):
     It is flexible and allows for quantized Q17 stored in int64 or ideal float64 handling of data
     between abstract methods.
     """
-
-    phase_reference: complex64
+    # Random seed sequence atributes
     seed_seq: SeedSequence
-    _phase_noise_seed: SeedSequence
+    _dac_rng_seed: SeedSequence
+    _mixer_rng_seed: SeedSequence
 
-    rrc_filter_state: NDArray[int64 | float64]
-    lpf_filter_state: NDArray[int64 | float64]
-    halfband_1_filter_state: NDArray[int64 | float64]
-    halfband_2_filter_state: NDArray[int64 | float64]
-    halfband_3_filter_state: NDArray[int64 | float64]
+    # Baseband processing stage atributes
+    rrc_filter_stage: DSPsymmetricFilterStage
+    clean_filter_stage: DSPsymmetricFilterStage
+    halfband_1_stage: DSPsymmetricFilterStage
+    halfband_2_stage: DSPsymmetricFilterStage
+    halfband_3_stage: DSPsymmetricFilterStage
 
-    _error_generation_state: bool
-    _i_ch_generator: Generator
-    _q_ch_generator: Generator
+    baseband_stage_delay_output_rate: int
+    baseband_stage_output_rate: int
 
-    i_ch_ofst_correction: float64
-    q_ch_ofst_correction: float64
-    i_ch_gain_correction: float64
-    q_ch_gain_correction: float64
-
-    _i_ch_offset_err: float64
-    _q_ch_offset_err: float64
-    _i_ch_gain_err: float64
-    _q_ch_gain_err: float64
-
-    _q_ch_phase_err: float
-    _q_ch_phase_correction: float
-
+    bessel_filter = bessel(9, 100E3, btype='lowpass', analog=False,
+                           fs=float(TETRA_TX_SIMULATION_SAMPLE_RATE), output="sos")
     _q_bessel_state: NDArray[float64]
     _i_bessel_state: NDArray[float64]
 
-    baseband_delay: int
+    analog_reconstruction_delay_output_rate: int
+    analog_reconstruction_output_rate: int
 
-    sos = bessel(9, 100E3, btype='lowpass', analog=False, fs=float(TETRA_TX_SIMULATION_SAMPLE_RATE), output="sos")
+    # Mixer stage atributes
+    mixer_stage_delay_output_rate: int
+    mixer_stage_output_rate: int
+    mixer_stage_gain_db: float
+
+    # VGA stage atributes
+
+    # PA and band filter atributes
 
     def __init__(self, seed_seq: SeedSequence | None = None):
 
@@ -112,27 +109,16 @@ class RFTransmitter(ABC):
             self.seed_seq = SeedSequence()
         else:
             self.seed_seq = seed_seq
-        _i_ch_seed, _q_ch_seed, self._phase_noise_seed = self.seed_seq.spawn(3)
+        self._dac_rng_seed, self._mixer_rng_seed = self.seed_seq.spawn(2)
 
-        self.phase_reference = complex64(1 + 0j)
-        self._error_generation_state = False
-        self._i_ch_generator = Generator(PCG64(_i_ch_seed))
-        self._q_ch_generator = Generator(PCG64(_q_ch_seed))
+        # Analog reconstruction variables
+        self._q_bessel_state = zeros(shape=0, dtype=float64)
+        self._i_bessel_state = zeros(shape=0, dtype=float64)
+        self.analog_reconstruction_delay_output_rate = TX_ANALOG_GROUP_DELAY_AT_640SPS + ZOH_DELAY
+        self.analog_reconstruction_output_rate = TETRA_TX_SIMULATION_SAMPLE_RATE
 
-        self.i_ch_ofst_correction = float64(0)
-        self.q_ch_ofst_correction = float64(0)
-        self.i_ch_gain_correction = float64(1)
-        self.q_ch_gain_correction = float64(1)
-
-        self._i_ch_offset_err = float64(0)
-        self._q_ch_offset_err = float64(0)
-        self._i_ch_gain_err = float64(0)
-        self._q_ch_gain_err = float64(0)
-
-        self._q_ch_phase_err = float(0.0174533)
-        self._q_ch_phase_correction = float(0)
-
-        self.baseband_delay = 0
+        # Mixer stage variables
+        self.mixer_stage_gain_db = -12.9
 
     @abstractmethod
     def _baseband_processing(self, symbol_complex_data: NDArray[complex64],
@@ -147,22 +133,89 @@ class RFTransmitter(ABC):
     def _dac_conversion(self, i_ch: NDArray[int64 | float64], q_ch: NDArray[int64 | float64]
                         ) -> tuple[NDArray[float64], NDArray[float64]]:
         """
-        Base abstract method that converts baseband processed data into dac code representation,
+        Base abstract method that converts baseband processed data into dac code representation, applying
+        non linea
         """
+        # DAC bit depth
+        # INL/DNL
+        # gain and offset errors in I and Q channel DACs
+        # cross coupling / isolation of channels
         raise NotImplementedError
 
-    @abstractmethod
     def _analog_reconstruction(self, i_ch: NDArray[float64],
                                q_ch: NDArray[float64],
                                burst_ramp_periods: tuple[int, int]
                                ) -> NDArray[complex128]:
         """
-        base abstract method that takes in DAC codes at rate Rs, converts to real floats with ZOH with
-        sampling rate Rif which is x9 more than Rs, then filters with analog reconstruction filter.
+        Takes in DAC codes at rate Rs, converts to real floats with ZOH with
+        sampling rate Rif which is x10 more than Rs, then filters with analog reconstruction filter.
+
+        Does not model gain or offset errors, coupling, phase noise or LO leakage
         """
-        # coupling
-        # gain error
-        # offset
+        # 1. ZOH at TRANSMIT_SIMULATION_SAMPLING_FACTOR to the simulation sample rate
+        i_float_data = repeat(i_ch, TRANSMIT_SIMULATION_SAMPLING_FACTOR)
+        q_float_data = repeat(q_ch, TRANSMIT_SIMULATION_SAMPLING_FACTOR)
+
+        # 2. Perform analog reconstruction filtering
+        # Apply filtering to each channel individually
+        if self._i_bessel_state.size == 0:
+            # Set the initial conditions to zero out the filter state for the first burst
+            self._i_bessel_state = zeros_like(sosfilt_zi(self.bessel_filter))
+            self._q_bessel_state = zeros_like(sosfilt_zi(self.bessel_filter))
+        elif burst_ramp_periods[0] != 0:
+            # If we discontunious with previous bursts filter would have rang out, thus reset as well
+            self._i_bessel_state.fill(0.0)
+            self._q_bessel_state.fill(0.0)
+
+        # If we are not continuous with previous burst then we can pre-pend a pad
+        # If we are not continuous with subsequent burst then we can post-pend a pad
+        # Pad lengths are just set to 2 symbols
+        pad_len = 2 * TRANSMIT_SIMULATION_SAMPLING_FACTOR * TX_BB_SAMPLING_FACTOR
+        pads = (0 if burst_ramp_periods[0] == 0 else pad_len, 0 if burst_ramp_periods[1] == 0 else pad_len)
+        i_float_data = pad(i_float_data, pads, 'constant', constant_values=(0.0, 0.0))
+        q_float_data = pad(q_float_data, pads, 'constant', constant_values=(0.0, 0.0))
+
+        analog_i, self._i_bessel_state = sosfilt(self.bessel_filter, i_float_data, zi=self._i_bessel_state)
+        analog_q, self._q_bessel_state = sosfilt(self.bessel_filter, q_float_data, zi=self._q_bessel_state)
+
+        # Discard padding
+        delay = self.analog_reconstruction_delay_output_rate
+
+        start = pads[0] + (delay if pads[0] else 0)
+        if pads[1]:
+            stop = -(pads[1] - delay)
+        else:
+            stop = None
+
+        analog_i = analog_i[start:stop]
+        analog_q = analog_q[start:stop]
+
+        # 3. Convert to complex signal
+        bb_signal = zeros_like(analog_i, dtype=complex128)
+        bb_signal[:] = (analog_i + 1j*analog_q).astype(complex128)
+        return bb_signal
+
+    @abstractmethod
+    def _direct_conversion_mixer(self, bb_signal: NDArray[complex128]) -> NDArray[complex128]:
+        """
+        base abstract method that takes in a bb_signal at the full tetra simulation rate, and applies non-linearities
+        to the signal in relation to a direct conversion mixer and returns an RF signal (centered at baseband) with
+        those impariments
+        """
+        # I,Q Channel offset and gain errors and corrections
+        # Quadrature error (phase delta from 90 degree difference between channels)
+        # Carrier leakage
+        # Carrier frequency offset (CFO)
+        # phase noise
+        raise NotImplementedError
+
+    @abstractmethod
+    def force_calibration(self) -> None:
+        """
+        base abstract method that tells implementations to force all correctable errors to zero using calibration
+        coefficents. This doesnt apply to some things like Phase noise AWGN, but more like phase, gain, offset errors,
+        and CFO
+        """
         raise NotImplementedError
 
     def _handle_sublot_burst(self, burst_bit_seq: NDArray[uint8], burst_ramp_periods: tuple[int, int],
@@ -342,7 +395,7 @@ class RFTransmitter(ABC):
             # if we are not ramping up at the start of the burst, then we can assume it is continuous with
             # the previous burst and use the the internal phase reference state
             burst_ramp_state = (burst_ramp_periods[0] != 0, burst_ramp_periods[1] != 0)
-            burst_phase_ref = complex64(1 + 0j) if burst_ramp_state[0] else self.phase_reference
+            burst_phase_ref = complex64(1 + 0j)
 
             # 4. Modulate the burst bits into 255 symbols
             input_symbol_complex_data = dqpsk_modulator(burst_bit_seq, burst_ramp_periods, burst_phase_ref)
@@ -363,7 +416,9 @@ class RFTransmitter(ABC):
             return i_float, q_float
         # 7. Create tx representation
 
-        rf_data = self._analog_reconstruction(i_float, q_float, burst_ramp_periods)
+        bb_data = self._analog_reconstruction(i_float, q_float, burst_ramp_periods)
+
+        rf_data = self._direct_conversion_mixer(bb_data)
 
         return rf_data
 
@@ -378,27 +433,50 @@ class RealTransmitter(RFTransmitter):
     modulator LO.
     """
     mixer_phase_noise: PhaseNoiseSimulator
+    realistic_dac: RealisticTETRADAC
+    realistic_mixer: RealisticTETRAQuadratureMixer
 
     def __init__(self, seed_seq: SeedSequence | None = None):
         super().__init__(seed_seq)
-        self.rrc_filter_state = zeros(shape=(2, len(TX_RRC_Q17_COEFFICIENTS)-1), dtype=int64)
-        self.lpf_filter_state = zeros(shape=(2, len(TX_LPF_Q17_COEFFICIENTS)-1), dtype=int64)
-        self.halfband_1_filter_state = zeros(shape=(2, len(TX_HALFBAND1_Q17_COEFFICIENTS)-1), dtype=int64)
-        self.halfband_2_filter_state = zeros(shape=(2, len(TX_HALFBAND2_Q17_COEFFICIENTS)-1), dtype=int64)
-        self.halfband_3_filter_state = zeros(shape=(2, len(TX_HALFBAND3_Q17_COEFFICIENTS)-1), dtype=int64)
 
-        self._q_bessel_state = zeros(shape=0, dtype=float64)
-        self._i_bessel_state = zeros(shape=0, dtype=float64)
+        # Baseband stage variables
+        self.rrc_filter_stage = DSPsymmetricFilterStage(TX_RRC_Q17_COEFFICIENTS, 8)
+        self.clean_filter_stage = DSPsymmetricFilterStage(TX_LPF_Q17_COEFFICIENTS, 1)
+        self.halfband_1_stage = DSPsymmetricFilterStage(TX_HALFBAND1_Q17_COEFFICIENTS, 2)
+        self.halfband_2_stage = DSPsymmetricFilterStage(TX_HALFBAND2_Q17_COEFFICIENTS, 2)
+        self.halfband_3_stage = DSPsymmetricFilterStage(TX_HALFBAND3_Q17_COEFFICIENTS, 2)
 
-        self.mixer_phase_noise = PhaseNoiseSimulator(TETRA_TX_SIMULATION_SAMPLE_RATE,
-                                                     OPENTETRAPHYMAC_TX_HW_SSB_MASK,
-                                                     self._phase_noise_seed)
+        # Calculating the cumulative delay of the processing stages
+        delay = 0.0
+        delay += self.rrc_filter_stage.group_delay_input * 64
+        delay += self.clean_filter_stage.group_delay_input * 8
+        delay += self.halfband_1_stage.group_delay_input * 8
+        delay += self.halfband_2_stage.group_delay_input * 4
+        delay += self.halfband_3_stage.group_delay_input * 2
+        self.baseband_stage_delay_output_rate = int(ceil(delay))
+        self.baseband_stage_output_rate = TX_BB_SAMPLING_FACTOR * TETRA_SYMBOL_RATE
 
-        self.baseband_delay = int((self.rrc_filter_state[0].size / 2) * 8)
-        self.baseband_delay += int((self.lpf_filter_state[0].size / 2) * 8)
-        self.baseband_delay += int((self.halfband_1_filter_state[0].size / 2) * 4)
-        self.baseband_delay += int((self.halfband_2_filter_state[0].size / 2) * 2)
-        self.baseband_delay += int((self.halfband_3_filter_state[0].size / 2))
+        # DAC conversion variables
+        self.realistic_dac = RealisticTETRADAC(self._dac_rng_seed,
+                                               apply_i_q_error=False,
+                                               apply_dac_non_linearities=False)
+
+        # Analog reconstruction variables
+        # refer to base class init since analog reconstruction is shared across real and ideal implementations
+
+        # Mixer stage variables
+        self.realistic_mixer = RealisticTETRAQuadratureMixer(TETRA_TX_SIMULATION_SAMPLE_RATE,
+                                                             OPENTETRAPHYMAC_TX_HW_SSB_MASK,
+                                                             self.mixer_stage_gain_db, self._mixer_rng_seed,
+                                                             apply_cfo_error=False,
+                                                             apply_carrier_leakage=False,
+                                                             apply_quadrature_error=False,
+                                                             apply_i_q_error=False,
+                                                             apply_phase_noise=True)
+        self.mixer_stage_delay_output_rate = 0
+        self.mixer_stage_output_rate = TETRA_TX_SIMULATION_SAMPLE_RATE
+        # VGA stage variables
+        # PA stage variables
 
     def _baseband_processing(self, symbol_complex_data: NDArray[complex64],
                              burst_ramp_periods: tuple[int, int]) -> tuple[NDArray[int64], NDArray[int64]]:
@@ -414,15 +492,15 @@ class RealTransmitter(RFTransmitter):
         :rtype: tuple[NDArray[int64], NDArray[int64]]
         """
         # 1. Determine if prepending and/or postpending zeros to flush is required
-        # start_offset = 0
-        # end_offset = 0
+        start_offset = 0
+        end_offset = 0
         # 1a. continuous with previous burst consideration:
         if burst_ramp_periods[0] != 0:
             # Since we ramp up, we are not continuous with previous data, and must flush the FIRs with prepended zeros
             insulated_input_data = concatenate((full(shape=BASE_SAMPLE_RATE_ZERO_FIR_FLUSH_COUNT,
                                                fill_value=complex64(1 + 0j), dtype=complex64),
                                                symbol_complex_data))
-            # start_offset = BASE_SAMPLE_RATE_ZERO_FIR_FLUSH_COUNT
+            start_offset = BASE_SAMPLE_RATE_ZERO_FIR_FLUSH_COUNT
 
         else:
             insulated_input_data = symbol_complex_data.copy()
@@ -432,72 +510,66 @@ class RealTransmitter(RFTransmitter):
             # Since we ramp down at the end, we are not continuous afterwards and
             # should flush data with postpended zeros
             insulated_input_data = concatenate((insulated_input_data, full(shape=BASE_SAMPLE_RATE_ZERO_FIR_FLUSH_COUNT,
-                                               fill_value=complex64(1 + 0j), dtype=complex64)))
-            # end_offset = BASE_SAMPLE_RATE_ZERO_FIR_FLUSH_COUNT
+                                               fill_value=symbol_complex_data[-1], dtype=complex64)))
+            end_offset = BASE_SAMPLE_RATE_ZERO_FIR_FLUSH_COUNT
 
-        # mag = sqrt(insulated_input_data.real[(start_offset):
-        #                                      len(insulated_input_data.real)-(end_offset)].astype(float64)**2
-        #            + insulated_input_data.imag[(start_offset):
-        #                                        len(insulated_input_data.imag)-(end_offset)].astype(float64)**2)
+        mag = sqrt(insulated_input_data.real[(start_offset): -(end_offset)].astype(float64)**2
+                   + insulated_input_data.imag[(start_offset): -(end_offset)].astype(float64)**2)
 
-        # print("\nPre x8 upsampling - symbol mapper ", "peakFS: ", mag.max()/(1), "rmsFS: ", sqrt(mean(mag**2))/(1))
-        # 2. Upsample by x8 with zero insertions, and quantize data to Q1.17 fixed format stored in int64
-        stage_1_symbols = oversample_data_quantized(insulated_input_data, 8)
+        max_real = max(insulated_input_data.real[(start_offset): -(end_offset)])
+        max_imag = max(insulated_input_data.imag[(start_offset): -(end_offset)])
+        max_res = float(max(max_imag, max_real))
+        mean_real = mean(insulated_input_data.real[(start_offset): -(end_offset)].astype(float64))
+        mean_imag = mean(insulated_input_data.imag[(start_offset): -(end_offset)].astype(float64))
+        print("\nPre Quantization - symbol mapper "
+              "peak Mag. FS: ", mag.max(), "rms Mag. FS: ", sqrt(mean(mag**2)),
+              f"mean real FS: {mean_real}, mean imag. FS: {mean_imag}"
+              f"max component value FS: {max_res}")
+
+        base_symbols = oversample_data_quantized(insulated_input_data, 1)
 
         # 3. Perform RRC filtering
-        stage_2_symbols = zeros_like(stage_1_symbols)
-        stage_2_symbols[0], stage_2_symbols[1], self.rrc_filter_state[0], self.rrc_filter_state[1] = \
-            dsp_fir_i_q_stream_convolve(stage_1_symbols[0], stage_1_symbols[1], TX_RRC_Q17_COEFFICIENTS,
-                                        self.rrc_filter_state, 4)
-
+        i_ch, q_ch, valid_length = self.rrc_filter_stage.filter(base_symbols[0], base_symbols[1],
+                                                                base_symbols.shape[1], 2)
         # 4. Perform cleanup LPF'ing
-        stage_3_symbols = zeros_like(stage_2_symbols)
-        stage_3_symbols[0], stage_3_symbols[1], self.lpf_filter_state[0], self.lpf_filter_state[1] = \
-            dsp_fir_i_q_stream_convolve(stage_2_symbols[0], stage_2_symbols[1], TX_LPF_Q17_COEFFICIENTS,
-                                        self.lpf_filter_state, 1)
-
+        i_ch, q_ch, valid_length = self.clean_filter_stage.filter(i_ch, q_ch, valid_length, 0)
         # 5. Perform x2 upsampling with zero insertions and filter - Part 1
-        stage_4_symbols = zeros(shape=(2, 2*stage_3_symbols.shape[1]), dtype=int64)
-        stage_4_symbols[:, ::2] = stage_3_symbols
-
-        stage_5_symbols = zeros_like(stage_4_symbols)
-        stage_5_symbols[0], stage_5_symbols[1], self.halfband_1_filter_state[0], self.halfband_1_filter_state[1] = \
-            dsp_fir_i_q_stream_convolve(stage_4_symbols[0], stage_4_symbols[1], TX_HALFBAND1_Q17_COEFFICIENTS,
-                                        self.halfband_1_filter_state, 2)
-
+        i_ch, q_ch, valid_length = self.halfband_1_stage.filter(i_ch, q_ch, valid_length, 1)
         # 6. Perform x2 upsampling with zero insertions and filter - Part 2
-        stage_6_symbols = zeros(shape=(2, 2*stage_5_symbols.shape[1]), dtype=int64)
-        stage_6_symbols[:, ::2] = stage_5_symbols
-
-        stage_7_symbols = zeros_like(stage_6_symbols)
-        stage_7_symbols[0], stage_7_symbols[1], self.halfband_2_filter_state[0], self.halfband_2_filter_state[1] = \
-            dsp_fir_i_q_stream_convolve(stage_6_symbols[0], stage_6_symbols[1], TX_HALFBAND2_Q17_COEFFICIENTS,
-                                        self.halfband_2_filter_state, 2)
-
+        i_ch, q_ch, valid_length = self.halfband_2_stage.filter(i_ch, q_ch, valid_length, 1)
         # 7. Perform x2 upsampling with zero insertions and filter - Part 3
-        stage_8_symbols = zeros(shape=(2, 2*stage_7_symbols.shape[1]), dtype=int64)
-        stage_8_symbols[:, ::2] = stage_7_symbols
+        i_ch, q_ch, valid_length = self.halfband_3_stage.filter(i_ch, q_ch, valid_length, 1)
 
-        stage_9_symbols = zeros_like(stage_8_symbols)
-        stage_9_symbols[0], stage_9_symbols[1], self.halfband_3_filter_state[0], self.halfband_3_filter_state[1] = \
-            dsp_fir_i_q_stream_convolve(stage_8_symbols[0], stage_8_symbols[1], TX_HALFBAND3_Q17_COEFFICIENTS,
-                                        self.halfband_3_filter_state, 2)
+        i_ch = i_ch[:valid_length]
+        q_ch = q_ch[:valid_length]
 
         # 8. Extract useful part of burst
         full_pad_length = int(BASE_SAMPLE_RATE_ZERO_FIR_FLUSH_COUNT*TX_BB_SAMPLING_FACTOR)
-        pre_trim = full_pad_length + self.baseband_delay if burst_ramp_periods[0] != 0 else 0
-        post_trim = full_pad_length - self.baseband_delay if burst_ramp_periods[1] != 0 else 0
+        pre_trim = full_pad_length + self.baseband_stage_delay_output_rate if burst_ramp_periods[0] != 0 else 0
+        post_trim = full_pad_length - self.baseband_stage_delay_output_rate if burst_ramp_periods[1] != 0 else 0
         if post_trim:
-            stage_9_symbols = stage_9_symbols[:, pre_trim:-post_trim].copy()
+            i_ch = i_ch[pre_trim:-post_trim].copy()
+            q_ch = q_ch[pre_trim:-post_trim].copy()
         else:
-            stage_9_symbols = stage_9_symbols[:, pre_trim:].copy()
+            i_ch = i_ch[pre_trim:].copy()
+            q_ch = q_ch[pre_trim:].copy()
 
-        # TODO: Add runtime assertion if we go out of Fullscale for Q17
         # 9. Perform ramping on signal
-        i_ramped_symbols, q_ramped_symbols = power_ramping_quantized(stage_9_symbols[0], stage_9_symbols[1],
+        i_ramped_symbols, q_ramped_symbols = power_ramping_quantized(i_ch.astype(int64), q_ch.astype(int64),
                                                                      burst_ramp_periods)
-        # mag = sqrt(i_ramped_symbols.astype(float64)**2 + q_ramped_symbols.astype(float64)**2)
-        # print("Post ramping ", "peakFS: ", mag.max()/(1 << 17), "rmsFS: ", sqrt(mean(mag**2))/(1 << 17))
+        start_offset *= 64
+        end_offset *= 64
+        mag = sqrt(i_ramped_symbols[start_offset: -end_offset].astype(float64)**2
+                   + q_ramped_symbols[start_offset: -end_offset].astype(float64)**2)
+        max_real = max(i_ramped_symbols[(start_offset): -(end_offset)])
+        max_imag = max(q_ramped_symbols[(start_offset): -(end_offset)])
+        max_res = float(max(max_imag, max_real)) / (1 << 17)
+        mean_real = mean(i_ramped_symbols[(start_offset): -(end_offset)].astype(float64))
+        mean_imag = mean(q_ramped_symbols[(start_offset): -(end_offset)].astype(float64))
+        print("Output Data "
+              "peak Mag. FS: ", mag.max()/(1 << 17), "rms Mag. FS: ", sqrt(mean(mag**2))/(1 << 17),
+              f" mean real FS: {mean_real/(1 << 17)}, mean imag. FS: {mean_imag/(1 << 17)}"
+              f" max component value FS: {max_res}")
         return i_ramped_symbols, q_ramped_symbols
 
     def _dac_conversion(self, i_ch: NDArray[int64 | float64], q_ch: NDArray[int64 | float64]
@@ -506,109 +578,30 @@ class RealTransmitter(RFTransmitter):
         Converts baseband processed data into float representation with realistic dac non-linearity
         """
         # 1. Round Q17 data to 10bits for DAC
-        i_dac_bits = q17_rounding(i_ch.copy().astype(int64),
-                                  "rti", NUMBER_OF_FRACTIONAL_BITS - (OPENTETRAPHYMAC_HW_DAC_BIT_NUMBER-1))
-        q_dac_bits = q17_rounding(q_ch.copy().astype(int64),
-                                  "rti", NUMBER_OF_FRACTIONAL_BITS - (OPENTETRAPHYMAC_HW_DAC_BIT_NUMBER-1))
-
-        # 2. Convert to float64 values
-        i_float_data = i_dac_bits.astype(float64) / float(1 << 9)
-        q_float_data = q_dac_bits.astype(float64) / float(1 << 9)
-
-        # 3. Now we can add non-linearities which will be modelled as a uniform source as described by
-        #    10.1109/IC3I.2014.7019821 Taheri S. M, and Mohammadi B.
-        if not self._error_generation_state:
-            # Generate channel offset errors
-            self._i_ch_offset_err = self._i_ch_generator.uniform(-0.001, +0.001, 1)[0]
-            self._q_ch_offset_err = self._q_ch_generator.uniform(-0.001, +0.001, 1)[0]
-            # Generate gain offset errors
-            self._i_ch_gain_err = self._i_ch_generator.uniform(-0.02, +0.02, 1)[0]
-            self._q_ch_gain_err = self._q_ch_generator.uniform(-0.02, +0.02, 1)[0]
-
-        a = (0.1-0.06)/(2**OPENTETRAPHYMAC_HW_DAC_BIT_NUMBER - 1) * 1
-        b = (0.1+0.06)/(2**OPENTETRAPHYMAC_HW_DAC_BIT_NUMBER - 1) * 1
-
-        # Add INL-DNL error and channel offset error
-        i_float_data += self._i_ch_generator.uniform(a, b, len(i_float_data))
-        i_float_data += self._i_ch_offset_err
-
-        q_float_data += self._i_ch_generator.uniform(a, b, len(q_float_data))
-        q_float_data += self._q_ch_offset_err
-
-        # # Add gain error (from DAC and resistor mismatch)
-        i_float_data += self._i_ch_gain_err*i_float_data
-        q_float_data += self._q_ch_gain_err*q_float_data
-
-        # Add crosstalk between channels
-        q_copy = q_float_data.copy() * (10 ** (-95/10))
-        q_float_data += (i_float_data.copy()) * (10 ** (-95/10))
-        i_float_data += q_copy
-
-        # Apply offset and gain corrections done in mixer and/or DAC
-        i_float_data += self.i_ch_ofst_correction
-        i_float_data *= self.i_ch_gain_correction
-        q_float_data += self.q_ch_ofst_correction
-        q_float_data *= self.q_ch_gain_correction
+        if i_ch.dtype == int64 and q_ch.dtype == int64:
+            i_float_data, q_float_data = self.realistic_dac.dac_conversion(i_ch.astype(int64), q_ch.astype(int64))
+        else:
+            raise ValueError("Data type of i and or q channel is not int64")
 
         return i_float_data, q_float_data
 
-    def _analog_reconstruction(self, i_ch: NDArray[float64],
-                               q_ch: NDArray[float64],
-                               burst_ramp_periods: tuple[int, int]
-                               ) -> NDArray[complex128]:
+    def _direct_conversion_mixer(self, bb_signal: NDArray[complex128]) -> NDArray[complex128]:
         """
-        Takes in DAC codes at rate Rs, converts to real floats with ZOH with
-        sampling rate Rif which is x10 more than Rs, then filters with analog reconstruction filter.
-
-        Then converts I and Q channels to real data modeling phase error in quadrature modulation
+        Realistic direct conversion mixing, with I,Q channel offsets and gain errors and corrections, quadrature phase
+        error and correction, finite carrier leakage, carrier frequency offset, and phase noise
         """
-        # 1. ZOH at TRANSMIT_SIMULATION_SAMPLING_FACTOR to the simulation sample rate
-        i_float_data = repeat(i_ch, TRANSMIT_SIMULATION_SAMPLING_FACTOR)
-        q_float_data = repeat(q_ch, TRANSMIT_SIMULATION_SAMPLING_FACTOR)
-
-        # 2. Perform analog reconstruction filtering
-        # Apply filtering to each channel individually
-        if self._i_bessel_state.size == 0:
-            # Set the initial conditions to zero out the filter state for the first burst
-            self._i_bessel_state = zeros_like(sosfilt_zi(self.sos))
-            self._q_bessel_state = zeros_like(sosfilt_zi(self.sos))
-        elif burst_ramp_periods[0] != 0:
-            # If we discontunious with previous bursts filter would have rang out, thus reset as well
-            self._i_bessel_state.fill(0.0)
-            self._q_bessel_state.fill(0.0)
-
-        # If we are not continuous with previous burst then we can pre-pend a pad
-        # If we are not continuous with subsequent burst then we can post-pend a pad
-        # Pad lengths are just set to 2 symbols
-        pad_len = 2 * TRANSMIT_SIMULATION_SAMPLING_FACTOR * TX_BB_SAMPLING_FACTOR
-        pads = (0 if burst_ramp_periods[0] == 0 else pad_len, 0 if burst_ramp_periods[1] == 0 else pad_len)
-        i_float_data = pad(i_float_data, pads, 'constant', constant_values=(0.0, 0.0))
-        q_float_data = pad(q_float_data, pads, 'constant', constant_values=(0.0, 0.0))
-
-        analog_i, self._i_bessel_state = sosfilt(self.sos, i_float_data, zi=self._i_bessel_state)
-        analog_q, self._q_bessel_state = sosfilt(self.sos, q_float_data, zi=self._q_bessel_state)
-
-        # Discard padding
-        delay = TX_ANALOG_GROUP_DELAY_AT_640SPS + ZOH_DELAY
-
-        start = pads[0] + (delay if pads[0] else 0)
-        if pads[1]:
-            stop = -(pads[1] - delay)
-        else:
-            stop = None
-
-        analog_i = analog_i[start:stop]
-        analog_q = analog_q[start:stop]
-
-        # 3. Apply phase error and phase noise
-        analog_i = analog_i - analog_q*sin(self._q_ch_phase_err)
-        analog_q = analog_q*cos(self._q_ch_phase_err)
-
-        rf_signal = zeros_like(analog_i, dtype=complex128)
-        rf_signal = (analog_i + 1j*analog_q).astype(complex128)
-        rf_signal = self.mixer_phase_noise.apply_phase_noise(rf_signal)
-
+        rf_signal = self.realistic_mixer.upconvert(bb_signal, valid_input_length=bb_signal.size)
         return rf_signal
+
+    def force_calibration(self) -> None:
+        """
+        Method that tells stages to force all correctable errors to zero using calibration
+        coefficents. This doesnt apply to some things like Phase noise AWGN, but more like phase, gain, offset errors,
+        and CFO
+        """
+        # DAC errors
+        self.realistic_dac.force_calibration()
+        self.realistic_mixer.force_calibration()
 
 ###################################################################################################
 
@@ -622,20 +615,35 @@ class IdealTransmitter(RFTransmitter):
 
     def __init__(self, seed_seq: SeedSequence | None = None):
         super().__init__(seed_seq)
-        self.rrc_filter_state = zeros(shape=(2, len(TX_RRC_FLOAT_COEFFICIENTS)-1), dtype=float64)
-        self.lpf_filter_state = zeros(shape=(2, len(TX_LPF_FLOAT_COEFFICIENTS)-1), dtype=float64)
-        self.halfband_1_filter_state = zeros(shape=(2, len(TX_HALFBAND1_FLOAT_COEFFICIENTS)-1), dtype=float64)
-        self.halfband_2_filter_state = zeros(shape=(2, len(TX_HALFBAND2_FLOAT_COEFFICIENTS)-1), dtype=float64)
-        self.halfband_3_filter_state = zeros(shape=(2, len(TX_HALFBAND3_FLOAT_COEFFICIENTS)-1), dtype=float64)
 
-        self._q_bessel_state = zeros(shape=0, dtype=float64)
-        self._i_bessel_state = zeros(shape=0, dtype=float64)
+        # Baseband stage variables
+        self.rrc_filter_stage = DSPsymmetricFilterStage(TX_RRC_FLOAT_COEFFICIENTS, 8)
+        self.clean_filter_stage = DSPsymmetricFilterStage(TX_LPF_FLOAT_COEFFICIENTS, 1)
+        self.halfband_1_stage = DSPsymmetricFilterStage(TX_HALFBAND1_FLOAT_COEFFICIENTS, 2)
+        self.halfband_2_stage = DSPsymmetricFilterStage(TX_HALFBAND2_FLOAT_COEFFICIENTS, 2)
+        self.halfband_3_stage = DSPsymmetricFilterStage(TX_HALFBAND3_FLOAT_COEFFICIENTS, 2)
 
-        self.baseband_delay = int((self.rrc_filter_state[0].size / 2) * 8)
-        self.baseband_delay += int((self.lpf_filter_state[0].size / 2) * 8)
-        self.baseband_delay += int((self.halfband_1_filter_state[0].size / 2) * 4)
-        self.baseband_delay += int((self.halfband_2_filter_state[0].size / 2) * 2)
-        self.baseband_delay += int((self.halfband_3_filter_state[0].size / 2))
+        # Calculating the cumulative delay of the processing stages
+        delay = 0.0
+        delay += self.rrc_filter_stage.group_delay_input * 64
+        delay += self.clean_filter_stage.group_delay_input * 8
+        delay += self.halfband_1_stage.group_delay_input * 8
+        delay += self.halfband_2_stage.group_delay_input * 4
+        delay += self.halfband_3_stage.group_delay_input * 2
+        self.baseband_stage_delay_output_rate = int(ceil(delay))
+        self.baseband_stage_output_rate = TX_BB_SAMPLING_FACTOR * TETRA_SYMBOL_RATE
+
+        # DAC conversion variables
+        # No DAC conversion variables
+
+        # Analog reconstruction variables
+        # refer to base class init since analog reconstruction is shared across real and ideal implementations
+
+        # Mixer stage variables
+        self.mixer_stage_delay_output_rate = 0
+        self.mixer_stage_output_rate = TETRA_TX_SIMULATION_SAMPLE_RATE
+        # VGA stage variables
+        # PA stage variables
 
     def _baseband_processing(self, symbol_complex_data: NDArray[complex64],
                              burst_ramp_periods: tuple[int, int]) -> tuple[NDArray[float64], NDArray[float64]]:
@@ -646,15 +654,15 @@ class IdealTransmitter(RFTransmitter):
 
         # 1a. continuous with previous burst consideration:
         # 1. Determine if prepending and/or postpending zeros to flush is required
-        # start_offset = 0
-        # end_offset = 0
+        start_offset = 0
+        end_offset = 0
         # 1a. continuous with previous burst consideration:
         if burst_ramp_periods[0] != 0:
             # Since we ramp up, we are not continuous with previous data, and must flush the FIRs with prepended zeros
             insulated_input_data = concatenate((full(shape=BASE_SAMPLE_RATE_ZERO_FIR_FLUSH_COUNT,
                                                fill_value=complex64(1 + 0j), dtype=complex64),
                                                symbol_complex_data))
-            # start_offset = BASE_SAMPLE_RATE_ZERO_FIR_FLUSH_COUNT
+            start_offset = BASE_SAMPLE_RATE_ZERO_FIR_FLUSH_COUNT
 
         else:
             insulated_input_data = symbol_complex_data.copy()
@@ -665,72 +673,47 @@ class IdealTransmitter(RFTransmitter):
             # should flush data with postpended zeros
             insulated_input_data = concatenate((insulated_input_data, full(shape=BASE_SAMPLE_RATE_ZERO_FIR_FLUSH_COUNT,
                                                fill_value=complex64(1 + 0j), dtype=complex64)))
-            # end_offset = BASE_SAMPLE_RATE_ZERO_FIR_FLUSH_COUNT
+            end_offset = BASE_SAMPLE_RATE_ZERO_FIR_FLUSH_COUNT
 
-        # mag = sqrt(insulated_input_data.real[(start_offset):
-        #                                      len(insulated_input_data.real)-(end_offset)].astype(float64)**2
-        #            + insulated_input_data.imag[(start_offset):
-        #                                        len(insulated_input_data.imag)-(end_offset)].astype(float64)**2)
+        mag = sqrt(insulated_input_data.real[(start_offset):-(end_offset)].astype(float64)**2
+                   + insulated_input_data.imag[(start_offset):-(end_offset)].astype(float64)**2)
 
-        # print("\nPre x8 upsampling - symbol mapper ", "peakFS: ", mag.max()/(1), "rmsFS: ", sqrt(mean(mag**2))/(1))
+        print("\nPre x8 upsampling - symbol mapper ", "peakFS: ", mag.max()/(1), "rmsFS: ", sqrt(mean(mag**2))/(1))
 
         # 2. Upsample by x8 with zero insertions, and quantize data to Q1.17 fixed format stored in float64
-        stage_1_symbols = oversample_data_float(insulated_input_data, 8)
+        base_symbols = oversample_data_float(insulated_input_data, 1)
 
         # 3. Perform RRC filtering
-        stage_2_symbols = zeros_like(stage_1_symbols)
-        stage_2_symbols[0], stage_2_symbols[1], self.rrc_filter_state[0], self.rrc_filter_state[1] = \
-            dsp_fir_i_q_stream_convolve(stage_1_symbols[0], stage_1_symbols[1], TX_RRC_FLOAT_COEFFICIENTS,
-                                        self.rrc_filter_state, 4)
-
+        i_ch, q_ch, valid_length = self.rrc_filter_stage.filter(base_symbols[0], base_symbols[1],
+                                                                base_symbols.shape[1], 2)
         # 4. Perform cleanup LPF'ing
-        stage_3_symbols = zeros_like(stage_2_symbols)
-        stage_3_symbols[0], stage_3_symbols[1], self.lpf_filter_state[0], self.lpf_filter_state[1] = \
-            dsp_fir_i_q_stream_convolve(stage_2_symbols[0], stage_2_symbols[1], TX_LPF_FLOAT_COEFFICIENTS,
-                                        self.lpf_filter_state, 1)
-
+        i_ch, q_ch, valid_length = self.clean_filter_stage.filter(i_ch, q_ch, valid_length, 0)
         # 5. Perform x2 upsampling with zero insertions and filter - Part 1
-        stage_4_symbols = zeros(shape=(2, 2*stage_3_symbols.shape[1]), dtype=float64)
-        stage_4_symbols[:, ::2] = stage_3_symbols
-
-        stage_5_symbols = zeros_like(stage_4_symbols)
-        stage_5_symbols[0], stage_5_symbols[1], self.halfband_1_filter_state[0], self.halfband_1_filter_state[1] = \
-            dsp_fir_i_q_stream_convolve(stage_4_symbols[0], stage_4_symbols[1], TX_HALFBAND1_FLOAT_COEFFICIENTS,
-                                        self.halfband_1_filter_state, 2)
-
+        i_ch, q_ch, valid_length = self.halfband_1_stage.filter(i_ch, q_ch, valid_length, 1)
         # 6. Perform x2 upsampling with zero insertions and filter - Part 2
-        stage_6_symbols = zeros(shape=(2, 2*stage_5_symbols.shape[1]), dtype=float64)
-        stage_6_symbols[:, ::2] = stage_5_symbols
-
-        stage_7_symbols = zeros_like(stage_6_symbols)
-        stage_7_symbols[0], stage_7_symbols[1], self.halfband_2_filter_state[0], self.halfband_2_filter_state[1] = \
-            dsp_fir_i_q_stream_convolve(stage_6_symbols[0], stage_6_symbols[1], TX_HALFBAND2_FLOAT_COEFFICIENTS,
-                                        self.halfband_2_filter_state, 2)
-
+        i_ch, q_ch, valid_length = self.halfband_2_stage.filter(i_ch, q_ch, valid_length, 1)
         # 7. Perform x2 upsampling with zero insertions and filter - Part 3
-        stage_8_symbols = zeros(shape=(2, 2*stage_7_symbols.shape[1]), dtype=float64)
-        stage_8_symbols[:, ::2] = stage_7_symbols
+        i_ch, q_ch, valid_length = self.halfband_3_stage.filter(i_ch, q_ch, valid_length, 1)
 
-        stage_9_symbols = zeros_like(stage_8_symbols)
-        stage_9_symbols[0], stage_9_symbols[1], self.halfband_3_filter_state[0], self.halfband_3_filter_state[1] = \
-            dsp_fir_i_q_stream_convolve(stage_8_symbols[0], stage_8_symbols[1], TX_HALFBAND3_FLOAT_COEFFICIENTS,
-                                        self.halfband_3_filter_state, 2)
+        i_ch = i_ch[:valid_length]
+        q_ch = q_ch[:valid_length]
 
         # 8. Extract useful part of burst
         full_pad_length = int(BASE_SAMPLE_RATE_ZERO_FIR_FLUSH_COUNT*TX_BB_SAMPLING_FACTOR)
-        pre_trim = full_pad_length + self.baseband_delay if burst_ramp_periods[0] != 0 else 0
-        post_trim = full_pad_length - self.baseband_delay if burst_ramp_periods[1] != 0 else 0
-
+        pre_trim = full_pad_length + self.baseband_stage_delay_output_rate if burst_ramp_periods[0] != 0 else 0
+        post_trim = full_pad_length - self.baseband_stage_delay_output_rate if burst_ramp_periods[1] != 0 else 0
         if post_trim:
-            stage_9_symbols = stage_9_symbols[:, pre_trim:-post_trim].copy()
+            i_ch = i_ch[pre_trim:-post_trim].copy()
+            q_ch = q_ch[pre_trim:-post_trim].copy()
         else:
-            stage_9_symbols = stage_9_symbols[:, pre_trim:].copy()
+            i_ch = i_ch[pre_trim:].copy()
+            q_ch = q_ch[pre_trim:].copy()
 
         # 9. Perform ramping on signal
-        i_ramped_symbols, q_ramped_symbols = power_ramping_float(stage_9_symbols[0], stage_9_symbols[1],
+        i_ramped_symbols, q_ramped_symbols = power_ramping_float(i_ch.astype(float64), q_ch.astype(float64),
                                                                  burst_ramp_periods)
-        # mag = sqrt(i_ramped_symbols.astype(float64)**2 + q_ramped_symbols.astype(float64)**2)
-        # print("Post ramping ", "peakFS: ", mag.max(), "rmsFS: ", sqrt(mean(mag**2)))
+        mag = sqrt(i_ramped_symbols.astype(float64)**2 + q_ramped_symbols.astype(float64)**2)
+        print("Post ramping ", "peakFS: ", mag.max(), "rmsFS: ", sqrt(mean(mag**2)))
 
         return i_ramped_symbols, q_ramped_symbols
 
@@ -745,55 +728,17 @@ class IdealTransmitter(RFTransmitter):
 
         return i_float_data, q_float_data
 
-    def _analog_reconstruction(self, i_ch: NDArray[float64],
-                               q_ch: NDArray[float64],
-                               burst_ramp_periods: tuple[int, int]
-                               ) -> NDArray[complex128]:
+    def _direct_conversion_mixer(self, bb_signal: NDArray[complex128]) -> NDArray[complex128]:
         """
-        Takes in DAC codes at rate Rs, converts to real floats with ZOH with
-        sampling rate Rif which is x10 more than Rs, then filters with analog reconstruction filter.
-
-        Does not model gain or offset errors, coupling, phase noise or LO leakage
+        Ideal direct conversion mixer, no CFO, carrier leakage, quadrature error, IQ gain/offset imbalance or
+        phase noise.
         """
-        # 1. ZOH at TRANSMIT_SIMULATION_SAMPLING_FACTOR to the simulation sample rate
-        i_float_data = repeat(i_ch, TRANSMIT_SIMULATION_SAMPLING_FACTOR)
-        q_float_data = repeat(q_ch, TRANSMIT_SIMULATION_SAMPLING_FACTOR)
-
-        # 2. Perform analog reconstruction filtering
-        # Apply filtering to each channel individually
-        if self._i_bessel_state.size == 0:
-            # Set the initial conditions to zero out the filter state for the first burst
-            self._i_bessel_state = zeros_like(sosfilt_zi(self.sos))
-            self._q_bessel_state = zeros_like(sosfilt_zi(self.sos))
-        elif burst_ramp_periods[0] != 0:
-            # If we discontunious with previous bursts filter would have rang out, thus reset as well
-            self._i_bessel_state.fill(0.0)
-            self._q_bessel_state.fill(0.0)
-
-        # If we are not continuous with previous burst then we can pre-pend a pad
-        # If we are not continuous with subsequent burst then we can post-pend a pad
-        # Pad lengths are just set to 2 symbols
-        pad_len = 2 * TRANSMIT_SIMULATION_SAMPLING_FACTOR * TX_BB_SAMPLING_FACTOR
-        pads = (0 if burst_ramp_periods[0] == 0 else pad_len, 0 if burst_ramp_periods[1] == 0 else pad_len)
-        i_float_data = pad(i_float_data, pads, 'constant', constant_values=(0.0, 0.0))
-        q_float_data = pad(q_float_data, pads, 'constant', constant_values=(0.0, 0.0))
-
-        analog_i, self._i_bessel_state = sosfilt(self.sos, i_float_data, zi=self._i_bessel_state)
-        analog_q, self._q_bessel_state = sosfilt(self.sos, q_float_data, zi=self._q_bessel_state)
-
-        # Discard padding
-        delay = TX_ANALOG_GROUP_DELAY_AT_640SPS + ZOH_DELAY
-
-        start = pads[0] + (delay if pads[0] else 0)
-        if pads[1]:
-            stop = -(pads[1] - delay)
-        else:
-            stop = None
-
-        analog_i = analog_i[start:stop]
-        analog_q = analog_q[start:stop]
-
-        # 3. Convert to complex signal
-        rf_signal = zeros_like(analog_i, dtype=complex128)
-        rf_signal[:] = (analog_i + 1j*analog_q).astype(complex128)
+        rf_signal = bb_signal.copy()
+        rf_signal *= 10**(self.mixer_stage_gain_db/20)
         return rf_signal
+
+    def force_calibration(self) -> None:
+        """
+        For ideal implementation there are no errors we can correction for and "force" a calibration
+        """
+        pass

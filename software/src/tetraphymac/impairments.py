@@ -388,7 +388,7 @@ class PNBandGenerator:
         temp[self.mem_len:] = self.pn_gen.next(n_samp)
         self.upsample_fir_mem = temp[-self.mem_len:]
         y = sp_upfirdn(self.upsample_fir_h, temp, up=self.factor)
-        return y[self.mem_len*self.factor: self.mem_len*self.factor + n_samp*self.factor]
+        return y[self.upsample_fir_h.size - 1: self.upsample_fir_h.size - 1 + n_samp*self.factor]
 
     def generate(self, n_samp: int) -> NDArray[float64]:
         """
@@ -409,8 +409,8 @@ class PNBandGenerator:
         # filtering or FFT filtering for these filter sizes
         pn_samples = sp_upfirdn(self.upsample_fir_h, samples, up=self.factor)
         # It should be noted that this inccurs a delay of (self.upsample_fir_h.size - 1) //2
-        # However, because the input signal is stocastic, a delay does not matter for our purposes
-        return pn_samples[self.mem_len*self.factor: self.mem_len*self.factor + n_samp*self.factor]
+        # However, because the input signal is stochastic, a delay does not matter for our purposes
+        return pn_samples[self.upsample_fir_h.size - 1: self.upsample_fir_h.size - 1 + n_samp*self.factor]
 
 
 class PhaseNoiseSimulator:
@@ -452,6 +452,11 @@ class PhaseNoiseSimulator:
     _high_output_buffer: NDArray[complex128]
     high_buffer_len: int
 
+    @property
+    def maximum_lookahead_length(self) -> int:
+        # The maximum lookahead length support of the phase noise generator is limited by the size of largest buffer
+        return self.low_buffer_len if self.low_buffer_len > self.high_buffer_len else self.high_buffer_len
+
     def __init__(self, f_sim: int, ssb_mask: dict[str, Tuple[float, float]], seed_seq: SeedSequence | None = None):
         """
         Initilizes the PhaseNoiseSimulator instance, performs warmup to fill the interpolation and coloured noise
@@ -473,9 +478,12 @@ class PhaseNoiseSimulator:
         self.low_n_h = 2**14
         self.high_n_h = 2**12
 
-        self._low_output_buffer = empty(shape=self.low_factor-1, dtype=complex128)
+        # Buffer size has been set to a common factor of 600, minus 1, to make bookkeeping easy while support a decent
+        # number of lookahead samples (~52us), it does not increase processing amount required at all since the samples
+        # are just keep in memory to have a "deterministic" or known in this case, output for future data
+        self._low_output_buffer = empty(shape=(self.low_factor*150)-1, dtype=complex128)
         self.low_buffer_len = 0
-        self._high_output_buffer = empty(shape=self.high_factor-1, dtype=complex128)
+        self._high_output_buffer = empty(shape=(self.high_factor*4)-1, dtype=complex128)
         self.high_buffer_len = 0
 
         if seed_seq is None:
@@ -503,66 +511,110 @@ class PhaseNoiseSimulator:
                                              self.upsample_fir_high_h, high_seed)
         self.high_band_gen.warmup(5*self.high_h_coef.size)
 
-    def apply_phase_noise(self, signal_block: NDArray[complex128]) -> NDArray[complex128]:
+    def apply_phase_noise(self, signal_block: NDArray[complex128],
+                          valid_input_length: int | None = None) -> NDArray[complex128]:
         """
         Generate n_samp number of coloured noise samples by filtering white noise through a FIR PSD mask,
-        self.ColouredNoiseGenerator.h_coef, and upsampling by a factor self.factor and then filtering through a
-        interpolation filter, self.upsample_fir_h, to get to sampling rate: self.f_sim
+        `ColouredNoiseGenerator.h_coef`, and upsampling by a factor and then filtering through a
+        interpolation filter, self.upsample_fir_h, to get to sampling rate: `f_sim`
 
         :param signal_block: Input signal
         :type signal_block: int
+        :param valid_input_length: The length of valid current BurstBlock samples being handled, indicates the number of
+         lookahead samples as: ``signal_block.size - valid_input_length``, for lookahead samples the internal state is
+         saved in such a way that we can generate continuous data for the next block called with identical values for
+         the lookahead samples as was previously called.
+        :type valid_input_length: int | None, default is None and thus internally set to signal_block.size
         :return: Returns signal_block * exp(1j * phi(f)), where phi(f) is a coloured noise approximating the target mask
         :rtype: NDArray[complex128]
         """
         # generate phase noise samples from each block, then add them
         n_samples = signal_block.size
 
-        def test(n: int, factor: int, buffer_len: int):
-            if buffer_len < n_samples:
+        if valid_input_length is None:
+            valid_input_length = n_samples
+
+        if valid_input_length < 0 or valid_input_length > n_samples:
+            raise ValueError(f"Passed `valid_input_length`: {valid_input_length} must be between 0 and"
+                             f" signal block size passed: {n_samples}")
+
+        # Generate enough final-rate phase noise data to cover the valid_input_length and lookahead samples
+        def gen_req(n: int, factor: int, buffer_len: int):
+            if buffer_len < n:
                 needed_samples = max(0, n - buffer_len)
                 buffer_used = buffer_len
             else:
                 needed_samples = 0
                 buffer_used = signal_block.size
             base_samples = (needed_samples + factor - 1) // factor
-            if base_samples == 0:
-                leftover_samples = buffer_len - buffer_used
-            else:
-                leftover_samples = (base_samples * factor) - needed_samples
-            return needed_samples, buffer_used, base_samples, leftover_samples
+            return needed_samples, buffer_used, base_samples
 
-        low_needed_samples, low_buffer_used, low_base_samples, low_leftover_samples = test(n_samples,
-                                                                                           self.low_factor,
-                                                                                           self.low_buffer_len)
-        high_needed_samples, high_buffer_used, high_base_samples, high_leftover_samples = test(n_samples,
-                                                                                               self.high_factor,
-                                                                                               self.high_buffer_len)
-        pn_array = zeros(shape=(n_samples), dtype=complex128)
+        low_needed_samples, low_buffer_used, low_base_samples = \
+            gen_req(n_samples, self.low_factor, self.low_buffer_len)
+        high_needed_samples, high_buffer_used, high_base_samples = \
+            gen_req(n_samples, self.high_factor, self.high_buffer_len)
+
+        low_generated_valid = max(0, valid_input_length - self.low_buffer_len)
+        low_generated_remaining = (low_base_samples * self.low_factor) - low_generated_valid
+        low_old_remaining = max(0, self.low_buffer_len - valid_input_length)
+        low_required_buffer = low_old_remaining + low_generated_remaining
+
+        high_generated_valid = max(0, valid_input_length - self.high_buffer_len)
+        high_generated_remaining = (high_base_samples * self.high_factor) - high_generated_valid
+        high_old_remaining = max(0, self.high_buffer_len - valid_input_length)
+        high_required_buffer = high_old_remaining + high_generated_remaining
+
+        # lookahead_length = n_samples - valid_input_length
+
+        if low_required_buffer > self._low_output_buffer.size:
+            raise ValueError(f"Required buffer size to support lookahead and valid lengths is: {low_required_buffer}"
+                             " which is greater than that supported by phase noise"
+                             f" low_band buffer size: {self._low_output_buffer.size}")
+        if high_required_buffer > self._high_output_buffer.size:
+            raise ValueError(f"Required buffer size to support lookahead and valid lengths is: {high_required_buffer}"
+                             " is greater than that supported by phase noise"
+                             f" high_band buffer size: {self._high_output_buffer.size}")
+
+        pn_array = zeros(shape=n_samples, dtype=complex128)
         pn_array[:low_buffer_used] = self._low_output_buffer[:low_buffer_used]
         if low_base_samples != 0:
             # Generate base rate samples of the process
             y = self.low_band_gen.generate(low_base_samples)
             pn_array[low_buffer_used:] += y[:low_needed_samples]
-            self._low_output_buffer[:low_leftover_samples] = y[low_needed_samples:]
-            self.low_buffer_len = low_leftover_samples
+            # Preserve all data after the valid length consumed portion
+            if low_old_remaining > 0:
+                self._low_output_buffer[:low_old_remaining] = self._low_output_buffer[valid_input_length:
+                                                                                      self.low_buffer_len]
+            if low_generated_remaining > 0:
+                self._low_output_buffer[low_old_remaining:
+                                        low_old_remaining+low_generated_remaining] = y[low_generated_valid:]
+            self.low_buffer_len = low_old_remaining + low_generated_remaining
         else:
-            self._low_output_buffer[:low_leftover_samples] = self._low_output_buffer[low_buffer_used:
-                                                                                     self.low_buffer_len]
-            self.low_buffer_len = low_leftover_samples
+            # No new samples required, we only take from output buffer
+            if low_old_remaining > 0:
+                self._low_output_buffer[:low_old_remaining] = self._low_output_buffer[valid_input_length:
+                                                                                      self.low_buffer_len]
+            self.low_buffer_len = low_old_remaining
 
         pn_array[:high_buffer_used] += self._high_output_buffer[:high_buffer_used]
         if high_base_samples != 0:
             # Generate base rate samples of the process
             y = self.high_band_gen.generate(high_base_samples)
             pn_array[high_buffer_used:] += y[:high_needed_samples]
-            self._high_output_buffer[:high_leftover_samples] = y[high_needed_samples:]
-            self.high_buffer_len = high_leftover_samples
+            # Preserve all data after the valid length consumed portion
+            if high_old_remaining > 0:
+                self._high_output_buffer[:high_old_remaining] = self._high_output_buffer[valid_input_length:
+                                                                                         self.high_buffer_len]
+            if high_generated_remaining > 0:
+                self._high_output_buffer[high_old_remaining:
+                                         high_old_remaining+high_generated_remaining] = y[high_generated_valid:]
+            self.high_buffer_len = high_old_remaining + high_generated_remaining
         else:
-            self._high_output_buffer[:high_leftover_samples] = self._high_output_buffer[high_buffer_used:
-                                                                                        self.high_buffer_len]
-            self.high_buffer_len = high_leftover_samples
+            if high_old_remaining > 0:
+                self._high_output_buffer[:high_old_remaining] = self._high_output_buffer[valid_input_length:
+                                                                                         self.high_buffer_len]
+            self.high_buffer_len = high_old_remaining
 
-        # apply phase noise to signal, using vector multiplication
         return (signal_block.reshape(-1) * exp(1j * pn_array)).reshape(signal_block.shape)
 
 ###################################################################################################

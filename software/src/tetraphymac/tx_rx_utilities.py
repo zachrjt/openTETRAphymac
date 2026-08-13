@@ -8,7 +8,8 @@ from sys import byteorder
 
 from numpy import complex64, pi, float64, ravel, zeros, int16, vstack, \
     fromfile, int64, concatenate, right_shift, clip, arange, cos, full, where, \
-    left_shift, sqrt, abs as np_abs, max as np_max, round as np_round
+    left_shift, sqrt, abs as np_abs, max as np_max, round as np_round, dtype as np_dtype, empty, \
+    ceil
 from numpy.typing import NDArray
 
 from scipy.signal import convolve as sp_convolve, upfirdn as sp_upfirdn
@@ -345,7 +346,7 @@ def assert_tail_is_zero(i_ch: NDArray[int64 | float64],
 
 def q17_rounding(accumulated_results: NDArray[int64],
                  rounding: Literal["rti"] | Literal["rtz"] | Literal['unbiased'] | Literal['truncate'] = "rti",
-                 right_shift_number: int = NUMBER_OF_FRACTIONAL_BITS):
+                 right_shift_number: int = NUMBER_OF_FRACTIONAL_BITS) -> NDArray[int64]:
     """
     Performs fixed point rounding on int64 object data, typically used for rounding down convolution
     accumulation result down to Q17 however can support rounding down to any number of bits.
@@ -499,214 +500,112 @@ def dsp_fir_i_q_stream_convolve(i_ch: NDArray[int64 | float64], q_ch: NDArray[in
 ###################################################################################################
 
 
-def dsp_fir_quantized_stream(input_symbols: NDArray[int64], h_coefficients: NDArray[int64],
-                             input_fir_state: NDArray[int64] | None = None,
-                             gain: Literal[1] | Literal[2] | Literal[4] | Literal[8] = 1
-                             ) -> tuple[NDArray[int64], NDArray[int64]]:
-    """
-    Handles performing FIR filter convolution process with continuous state control, models the 54bit accumulation
-    result stored int64 and subsequent rounding to Q17. Allows for "gain" by reducing rounding amount, to account for
-    loss of amplitude due to oversampling and zero insertion.
+class DSPsymmetricFilterStage:
+    h_coef: NDArray[int64 | float64]
+    upsample_factor: int
+    data_type: np_dtype[int64 | float64]
+    i_ch_mem: NDArray[int64 | float64]
+    q_ch_mem: NDArray[int64 | float64]
+    history_length: int
+    filter_transient_discard: int
 
-    Returns isolated input convolution result, as well as a FIR memory state that can be used when transmiting
-    continuous bursts for the subseqent burst.
+    @property
+    def lookahead_required(self) -> int:
+        return ceil((self.h_coef.size - 1) / (2 * self.upsample_factor))
 
-    :param input_symbols: Q17 formated input data to be filtered, should include isolation flushes/pads if burst
-     isolation from FIR memory or flushing of memory for subsequent bursts is required.
-    :type input_symbols: NDArray[int64]
-    :param h_coefficients: Q17 formated filter coefficents, can be of any order, DC gain of filter should be <=1 to
-     prevent overflow from occuring.
-    :type h_coefficients: NDArray[int64]
-    :param input_fir_state: The FIR memory state, typically taken as a return value of the preceding burst, Defaults to
-     None in the case there is no preceeding burst or no FIR memory is desired to be tracked.
-    :type input_fir_state: NDArray[int64] | None
-    :param gain: Gain of block taken after convolution during rounding of accumulated result, limited to 1, 2, 4, or 8
-    :type gain: Literal[1] | Literal[2] | Literal[4] | Literal[8]
-    :return: Returns (result of convolution of input_symbols, a new fir_state of the memory of the block for use with
-     subsequent blocks)
-    :rtype: tuple[NDArray[int64], NDArray[int64]]
-    """
+    @property
+    def group_delay_input(self) -> float:
+        return (self.h_coef.size - 1) / (2 * self.upsample_factor)
 
-    if gain not in [1, 2, 4, 8]:
-        raise ValueError(f"Passed gain value: {gain}, is not 1 or multiple of 2.")
+    def __init__(self, h_coef: NDArray[int64 | float64], upsample_factor: int):
+        self.data_type = h_coef.dtype
 
-    n_taps = h_coefficients.size
-    if input_fir_state is not None:
-        if input_fir_state.size != (n_taps - 1):
-            raise ValueError(f"Length of FIR state passed is {input_fir_state.size},"
-                             f" expected {(n_taps - 1)} based on h_coefficients passed.")
-    else:
-        input_fir_state = zeros(shape=(n_taps-1), dtype=int64)
+        if upsample_factor not in (1, 2, 4, 8, 16):
+            raise ValueError(f"Expected upsample factor of 1 or power of 2, got: {upsample_factor}")
+        self.upsample_factor = upsample_factor
 
-    # Prepend the state values, burst isolation flushes are handled externally to the function
-    input_data_extended = concatenate((input_fir_state, input_symbols))
+        # number of input samples required for a polyphase filter with h_coef number of output taps
+        mem_length = int(ceil((h_coef.size - 1) / self.upsample_factor))
+        self.i_ch_mem = zeros(shape=mem_length, dtype=self.data_type)
+        self.q_ch_mem = zeros(shape=mem_length, dtype=self.data_type)
+        self.history_length = mem_length
+        self.filter_transient_discard = h_coef.size - 1
 
-    # Stream the convolution results, note that prepended values come from state/memory of FIR from previous burst
-    full_accumulated_result = sp_convolve(input_data_extended, h_coefficients,
-                                          method="direct", mode="full").astype(int64)
+        self.h_coef = h_coef
 
-    # Data-aligned segment:
-    burst_segment = full_accumulated_result[(n_taps-1):(n_taps-1 + input_symbols.size)].copy()
-    # The rounding implemented is not pure unbiased rounding due to behaviour with negative values,
-    # however it provides greater precision than pure truncation and follow ECP5 DSP slices implementation
+    def reset_state(self):
+        self.i_ch_mem.fill(0)
+        self.q_ch_mem.fill(0)
 
-    if gain == 1:
-        shift_value = NUMBER_OF_FRACTIONAL_BITS
-    else:
-        shift_value = int(NUMBER_OF_FRACTIONAL_BITS - (gain // 2))
+    def filter(self, i_ch_input: NDArray[int64 | float64],
+               q_ch_input: NDArray[int64 | float64],
+               valid_input_length: int,
+               gain_shift: int,
+               repeatable: bool = False) -> tuple[NDArray[int64 | float64], NDArray[int64 | float64], int]:
 
-    output_accumulated_result = q17_rounding(burst_segment, right_shift_number=shift_value)
+        # 1. Input handling
+        if i_ch_input.dtype != self.i_ch_mem.dtype:
+            raise ValueError(f"I Ch. data type was {i_ch_input.dtype}, expected: {self.data_type}")
 
-    # Saturate output incase of clipping, it is not expected for this to occur due to the FIR gains and such
-    output_accumulated_result = clip(output_accumulated_result, -(1 << NUMBER_OF_FRACTIONAL_BITS),
-                                     (1 << NUMBER_OF_FRACTIONAL_BITS)-1).astype(int64)
+        if q_ch_input.dtype != self.q_ch_mem.dtype:
+            raise ValueError(f"Q Ch. data type was {q_ch_input.dtype}, expected: {self.data_type}")
 
-    # The new state of the FIR is the last n_taps-1 values of what was passed
-    new_fir_state = input_data_extended[-(n_taps-1):].copy()
+        if i_ch_input.size != q_ch_input.size:
+            raise ValueError(f"Differing sizes of I ch.:{i_ch_input.size}"
+                             f" and Q ch.:{q_ch_input.size} inputs, expected same")
 
-    return output_accumulated_result, new_fir_state
+        if gain_shift < 0 or gain_shift > NUMBER_OF_FRACTIONAL_BITS:
+            raise ValueError(f"Passed gain: {gain_shift}, is out of bounds: [0, {NUMBER_OF_FRACTIONAL_BITS}]")
 
-###################################################################################################
+        if valid_input_length < 0 or valid_input_length > i_ch_input.size:
+            raise ValueError(f"Passed valid_input_length = {valid_input_length}, is invalid for input size:"
+                             f" equal to {i_ch_input.size}")
+        # Lookahead length is the amount of extra samples provided to allow for "full" output streaming,
+        # i.e. the elimination of group delay by pushing samples through with subsequent burst data
+        # if current_length == input.size, then we are in casual streaming mode with no lookahead
+        lookahead_length = i_ch_input.size - valid_input_length
 
+        # 2. Concatenate the input values (including any lookahead values for "full" output) and the history
+        i_concate = empty(shape=i_ch_input.size+self.history_length, dtype=self.data_type)
+        q_concate = empty(shape=q_ch_input.size+self.history_length, dtype=self.data_type)
 
-def dsp_fir_float_stream(input_symbols: NDArray[float64], h_coefficients: NDArray[float64],
-                         input_fir_state_1: NDArray[float64] | None = None,
-                         gain: Literal[1] | Literal[2] | Literal[4] | Literal[8] = 1
-                         ) -> tuple[NDArray[float64], NDArray[float64]]:
-    """
-    Handles performing FIR filter convolution process with continuous state control, using float64 values.
-    Allows for "gain" by reducing rounding amount, to account for loss of amplitude due to oversampling
-    and zero insertion.
+        i_concate[:self.history_length] = self.i_ch_mem[:]
+        i_concate[self.history_length:] = i_ch_input[:]
+        q_concate[:self.history_length] = self.q_ch_mem[:]
+        q_concate[self.history_length:] = q_ch_input[:]
 
-    Returns isolated input convolution result, as well as a FIR memory state that can be used when transmiting
-    continuous bursts for the subseqent burst.
+        # 2. Update the memory, do not include the lookahead values
+        if not repeatable:
+            current_end = i_concate.size - lookahead_length
+            self.i_ch_mem[:] = i_concate[current_end - self.history_length:current_end]
+            self.q_ch_mem[:] = q_concate[current_end - self.history_length:current_end]
 
-    :param input_symbols: Float input data to be filtered, should include isolation flushes/pads if burst
-     isolation from FIR memory or flushing of memory for subsequent bursts is required.
-    :type input_symbols: NDArray[float64]
-    :param h_coefficients: Float filter coefficents, can be of any order, DC gain of filter should be <=1 to
-     prevent overflow from occuring.
-    :type h_coefficients: NDArray[float64]
-    :param input_fir_state: The FIR memory state, typically taken as a return value of the preceding burst, Defaults to
-     None in the case there is no preceeding burst or no FIR memory is desired to be tracked.
-    :type input_fir_state: NDArray[float64] | None
-    :param gain: Gain of block taken after convolution, limited to 1, 2, 4, or 8
-    :type gain: Literal[1] | Literal[2] | Literal[4] | Literal[8]
-    :return: Returns (result of convolution of input_symbols, a new fir_state of the memory of the block for use with
-     subsequent blocks)
-    :rtype: tuple[NDArray[float64], NDArray[float64]]
-    """
+        # 3. Filter and apply gain
+        i_samples = sp_upfirdn(self.h_coef, i_concate, up=self.upsample_factor)
+        q_samples = sp_upfirdn(self.h_coef, q_concate, self.upsample_factor)
 
-    if gain not in [1, 2, 4, 8]:
-        raise ValueError(f"Passed gain value: {gain}, is not 1 or multiple of 2.")
+        if self.data_type == int64:
+            shift_value = NUMBER_OF_FRACTIONAL_BITS - gain_shift
 
-    n_taps = h_coefficients.size
-    if input_fir_state_1 is not None:
-        if input_fir_state_1.size != (n_taps - 1):
-            raise ValueError(f"Length of FIR state passed is {input_fir_state_1.size},"
-                             f" expected {(n_taps - 1)} based on h_coefficients passed.")
-    else:
-        input_fir_state_1 = zeros(shape=(n_taps-1), dtype=float64)
-
-    # Prepend the state values, burst isolation flushes are handled externally to the function
-    input_data_extended = concatenate((input_fir_state_1, input_symbols))
-
-    # Stream the convolution results, note that prepended values come from state/memory of FIR from previous burst
-    full_accumulated_result = sp_convolve(input_data_extended, h_coefficients,
-                                          method="direct", mode="full").astype(float64)
-
-    # Data-aligned segment:
-    burst_segment = full_accumulated_result[(n_taps-1):(n_taps-1 + input_symbols.size)].copy()
-
-    # Gain
-    burst_segment *= gain
-
-    # The new state of the FIR is the last n_taps-1 values of what was passed
-    new_fir_state = input_data_extended[-(n_taps-1):].copy()
-
-    return burst_segment, new_fir_state
-
-###################################################################################################
-
-
-def dsp_upfirdn(i_ch: NDArray[int64 | float64], q_ch: NDArray[int64 | float64],
-                h_coefficients: NDArray[int64 | float64],
-                input_fir_state: NDArray[int64 | float64] | None = None,
-                upsample_factor: Literal[1] | Literal[2] | Literal[4] | Literal[8] = 1):
-
-    data_type = i_ch.dtype
-    if data_type != q_ch.dtype:
-        raise RuntimeError(f"Mismatched i and q data types passed, q_ch type: {q_ch.dtype}"
-                           f", expected {data_type} to match")
-
-    if data_type != h_coefficients.dtype:
-        raise RuntimeError(f"Mismatched i and h coefficents types passed, h_coefficents: {h_coefficients.dtype}"
-                           f", expected {data_type} to match")
-
-    if input_fir_state is not None and data_type != input_fir_state.dtype:
-        raise RuntimeError(f"Mismatched i and input_fir_state_1 types passed, h_coefficents: {input_fir_state.dtype}"
-                           f", expected {data_type} to match")
-
-    if upsample_factor not in [1, 2, 4, 8]:
-        raise ValueError(f"Passed upsample factor: {upsample_factor}, is not 1 or multiple of 2.")
-
-    n_taps = h_coefficients.size
-
-    i_ch_output = zeros(shape=i_ch.shape, dtype=data_type)
-    i_fir_state = zeros(shape=n_taps, dtype=data_type)
-    q_ch_output = zeros(shape=q_ch.shape, dtype=data_type)
-    q_fir_state = zeros(shape=n_taps, dtype=data_type)
-
-    for i, ch in enumerate((i_ch, q_ch)):
-
-        if input_fir_state is not None:
-            if input_fir_state.ndim != 2:
-                # if we only passed i_ch, then input_fir_state may just be 1-dimensional
-                fir_state = input_fir_state.copy() if i == 1 else zeros(shape=(n_taps-1), dtype=data_type)
-            else:
-                if input_fir_state.shape[1] != (n_taps - 1):
-                    raise ValueError(f"Length of FIR state passed is {input_fir_state.shape[1]},"
-                                     f" expected {(n_taps - 1)} based on h_coefficients passed.")
-                fir_state = input_fir_state[i].copy()
-        else:
-            fir_state = zeros(shape=(n_taps-1), dtype=data_type)
-        # Prepend the state values, burst isolation flushes are handled externally to the function
-        input_data_extended: NDArray[int64 | float64]
-        input_data_extended = concatenate((fir_state, ch))
-
-        # Stream the convolution results, note that prepended values come from state/memory of FIR from previous burst
-        full_accumulated_result = sp_upfirdn(h_coefficients, input_data_extended, up=upsample_factor).astype(data_type)
-
-        # Data-aligned segment:
-        burst_segment = full_accumulated_result[(n_taps-1):(n_taps-1 + i_ch.size)].copy()
-        # The rounding implemented is not pure unbiased rounding due to behaviour with negative values,
-        # however it provides greater precision than pure truncation and follow ECP5 DSP slices implementation
-
-        if upsample_factor == 1:
-            shift_value = NUMBER_OF_FRACTIONAL_BITS
-        else:
-            shift_value = int(NUMBER_OF_FRACTIONAL_BITS - (upsample_factor // 2))
-
-        if burst_segment.dtype == int64:
-            output_accumulated_result = \
-                q17_rounding(burst_segment, right_shift_number=shift_value)  # type: ignore[arg-type]
+            i_samples = q17_rounding(i_samples, right_shift_number=shift_value, rounding='rti')
+            q_samples = q17_rounding(q_samples, right_shift_number=shift_value, rounding='rti')
 
             # Saturate output incase of clipping, it is not expected for this to occur due to the FIR gains and such
-            output_accumulated_result = clip(output_accumulated_result, -(1 << NUMBER_OF_FRACTIONAL_BITS),
-                                             (1 << NUMBER_OF_FRACTIONAL_BITS)-1).astype(int64)
+            i_samples = clip(i_samples, -(1 << NUMBER_OF_FRACTIONAL_BITS), (1 << NUMBER_OF_FRACTIONAL_BITS)-1)
+            q_samples = clip(q_samples, -(1 << NUMBER_OF_FRACTIONAL_BITS), (1 << NUMBER_OF_FRACTIONAL_BITS)-1)
         else:
-            output_accumulated_result = burst_segment * upsample_factor
-        # The new state of the FIR is the last n_taps-1 values of what was passed
-        new_fir_state = input_data_extended[-(n_taps-1):].copy()
+            i_samples *= (2**gain_shift)
+            q_samples *= (2**gain_shift)
 
-        if i == 0:
-            i_ch_output = output_accumulated_result
-            i_fir_state = new_fir_state
-        else:
-            q_ch_output = output_accumulated_result
-            q_fir_state = new_fir_state
+        # 4. Extract output data
+        q_offset = self.filter_transient_discard
+        i_offset = self.filter_transient_discard
 
-    return i_ch_output, q_ch_output, i_fir_state, q_fir_state
+        return (i_samples[i_offset:],
+                q_samples[q_offset:],
+                valid_input_length * self.upsample_factor)
+
+###################################################################################################
 
 
 def power_ramping_quantized(i_ch: NDArray[int64], q_ch: NDArray[int64],

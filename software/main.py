@@ -87,11 +87,12 @@ def spectrum_and_acpr(yreal, yideal, Fs, window="ones"):
     plt.grid(True)
     plt.xlabel("Frequency (Hz)")
     plt.ylabel("Magnitude (dBm)")
-    plt.title("FFT of BB Filters with Hanning Window")
+    plt.xlim(-1.0E6, 1.0E6)
+    plt.title("FFT of Signal(s)")
     plt.legend()
     plt.show()
 
-def power_envelope(yreal, yideal, Fs, overlay:False):
+def power_envelope(yreal, yideal, Fs, overlay:bool = False):
 
     n = len(yreal)
     t = np.arange(n) / Fs
@@ -140,6 +141,7 @@ def main():
     # Generate burst data
     ss = np.random.SeedSequence(12345)
     tx_real = tetraTx.RealTransmitter(ss)
+    tx_real.force_calibration()
     tx_ideal = tetraTx.IdealTransmitter(ss)
 
     ul_tp_rf_channel = tetraPhy.PhysicalChannel("TP")
@@ -167,93 +169,97 @@ def main():
     print("Real digital tx ACPR results:")
     print(tetraMeas.tx_acpr_measurement(rx_real.astype(np.complex64), sn0, snmax, Fs2))
     print()
-    print("Real digita tx Wideband Noise results:")
+    print("Real digital tx Wideband Noise results:")
     print(tetraMeas.tx_wideband_noise_measurement(rx_real.astype(np.complex64), sn0, snmax, Fs2))
 
     tetraMeas.psd_welch(rx_real, sn0, snmax, Fs2)
-    #tetraMeas.psd_welch(rx_ideal, sn0, snmax, Fs2)
+    tetraMeas.psd_welch(rx_ideal, sn0, snmax, Fs2)
 
+    # Demonstrate .iq file saving ability
+    data = np.vstack((rx_real.real, rx_real.imag))
+    print(rx_real.size)
+    tetraUtil.save_burst_iqfile(data, "iqData.iq", endian="little")
+
+    rx_real = rx_real[ul_tp_burst.start_ramp_period*rp_f:-ul_tp_burst.end_ramp_period*rp_f]
+    rx_ideal = rx_ideal[ul_tp_burst.start_ramp_period*rp_f:-ul_tp_burst.end_ramp_period*rp_f]
+    spectrum_and_acpr(rx_real, rx_ideal, Fs2, "hann")
+
+    #########################################################################################################
+
+    # Demonstrate subslot uplink burst usage
+    pkt_control_ch1 = tetraLch.SCH_HU()
+    pkt_control_ch1.encode_type5_bits(pkt_control_ch1.generate_rnd_input(1))
+
+    pkt_control_ch2 = tetraLch.SCH_HU()
+    pkt_control_ch2.encode_type5_bits(pkt_control_ch1.generate_rnd_input(1))
+
+    ul_cp_rf_channel = tetraPhy.PhysicalChannel("CP")
+    ul_cp_burst = tetraPhy.ControlUplink(ul_cp_rf_channel)
+    sch_hu_burst1 = ul_cp_burst.construct_burst_sequence(pkt_control_ch1)
+    # ul_null_burst = tetraPhy.Null_Halfslot_Uplink_Burst(ul_cp_rf_channel)
+    # sch_hu_burst2 = ul_null_burst.constructBurstBitSequence()
+    sch_hu_burst2 = ul_cp_burst.construct_burst_sequence(pkt_control_ch2)
+
+    burst_modulation_bits2 = np.stack((sch_hu_burst2, sch_hu_burst1))
+
+    I_real, Q_real  = tx_real.transmit_burst(burst_modulation_bits2,
+                                            (ul_cp_burst.start_ramp_period, ul_cp_burst.end_ramp_period),
+                                            (ul_cp_burst.start_ramp_period, ul_cp_burst.end_ramp_period),
+                                            debug_return_stage="baseband")
+
+    I_ideal, Q_ideal = tx_ideal.transmit_burst(burst_modulation_bits2,
+                                              (ul_cp_burst.start_ramp_period, ul_cp_burst.end_ramp_period),
+                                              (ul_cp_burst.start_ramp_period, ul_cp_burst.end_ramp_period),
+                                              debug_return_stage="baseband")
+
+    # Demonstrate .iq file saving ability
+    data = np.vstack((I_real, Q_real))
+    tetraUtil.save_burst_iqfile(data, "iq_files\iqData.iq", endian="little")
+    i_data, q_data = tetraUtil.read_burst_iqfile("iq_files\iqData.iq", msb_aligned=True, endian="little")
+    I_real = i_data.copy()
+    Q_real = q_data.copy()
+    scale = float((1 << tetraUtil.NUMBER_OF_FRACTIONAL_BITS))
+
+    I_real = I_real.astype(np.float64) / scale
+    Q_real = Q_real.astype(np.float64) / scale
+    yreal = (I_real) + 1.0j*(Q_real)
+    yreal = yreal.astype(np.complex64)
+
+    yideal = I_ideal + 1.0j*Q_ideal
+    yideal = yideal.astype(np.complex64)
+
+    Fs = tetraConstants.TX_BB_SAMPLING_FACTOR * tetraTx.TETRA_SYMBOL_RATE
+    # Envelope comparison
+    power_envelope(yreal, yideal, Fs)
+
+    # Spectrum comparison
+    spectrum_and_acpr(yreal, yideal, Fs)
+
+def test():
+    # test playground function currently used to test the burstblock streaming architecture
     seed = np.random.SeedSequence(123456)
     tetra_streamer = tetraStream.BurstStreamBuilder()
     pkt_traffic_ch = tetraLch.TCH_4_8(n=4, seed_seq=seed)
 
     tetra_streamer.schedule_bursts(burst_type=tetraPhy.NormalUplinkBurst,
-                                   input_logical_ch=([pkt_traffic_ch],),
-                                   ms_adj_slot_ramp_bypass=True,
-                                   continuous_with_prior_blocks=True,
-                                   forced_scheduling=True,
-                                   fill_empty_channels=True)
+                                    input_logical_ch=([pkt_traffic_ch],),
+                                    ms_adj_slot_ramp_bypass=True,
+                                    continuous_with_prior_blocks=True,
+                                    forced_scheduling=True,
+                                    fill_empty_channels=True)
 
     pkt_control_ch = tetraLch.SCH_HU(seed)
     tetra_streamer.schedule_bursts(burst_type=tetraPhy.ControlUplink,
-                                   input_logical_ch=([pkt_control_ch],),
-                                   ms_adj_slot_ramp_bypass=True,
-                                   continuous_with_prior_blocks=True,
-                                   forced_scheduling=True,
-                                   fill_empty_channels=True)
+                                    input_logical_ch=([pkt_control_ch],),
+                                    ms_adj_slot_ramp_bypass=True,
+                                    continuous_with_prior_blocks=True,
+                                    forced_scheduling=True,
+                                    fill_empty_channels=True)
     
     burst_list = tetra_streamer.get_scheduled_bursts(return_all_future_bursts=True, increment_time_on_call=False)
     print()
     for burst in burst_list:
         print(burst)
-    # Demonstrate .iq file saving ability
-    # data = np.vstack((rx_real.real, rx_real.imag))
-    # print(rx_real.size)
-    # tetraUtil.save_burst_iqfile(data, "iqData.iq", endian="little")
-
-    # rx_real = rx_real[ul_tp_burst.start_ramp_period*rp_f:-ul_tp_burst.end_ramp_period*rp_f]
-    # rx_ideal = rx_ideal[ul_tp_burst.start_ramp_period*rp_f:-ul_tp_burst.end_ramp_period*rp_f]
-    # spectrum_and_acpr(rx_real, rx_ideal, Fs2, "hann")
-
-    #########################################################################################################
-
-    # Demonstrate subslot uplink burst usage
-    # pkt_control_ch1 = tetraLch.SCH_HU()
-    # pkt_control_ch1.encode_type5_bits(pkt_control_ch1.generate_rnd_input(1))
-
-    # pkt_control_ch2 = tetraLch.SCH_HU()
-    # pkt_control_ch2.encode_type5_bits(pkt_control_ch1.generate_rnd_input(1))
-
-
-    # ul_cp_burst = tetraPhy.ControlUplink(ul_cp_rf_channel)
-    # sch_hu_burst1 = ul_cp_burst.construct_burst_sequence(pkt_control_ch1)
-    # # ul_null_burst = tetraPhy.Null_Halfslot_Uplink_Burst(ul_cp_rf_channel)
-    # # sch_hu_burst2 = ul_null_burst.constructBurstBitSequence()
-    # sch_hu_burst2 = ul_cp_burst.construct_burst_sequence(pkt_control_ch2)
-
-    # burst_modulation_bits2 = np.stack((sch_hu_burst2, sch_hu_burst1))
-
-    # I_real, Q_real  = tx_real.transmit_burst(burst_modulation_bits2,
-    #                                         (ul_cp_burst.start_ramp_period, ul_cp_burst.end_ramp_period),
-    #                                         (ul_cp_burst.start_ramp_period, ul_cp_burst.end_ramp_period))
-
-    # I_ideal, Q_ideal = tx_ideal.transmit_burst(burst_modulation_bits2,
-    #                                           (ul_cp_burst.start_ramp_period, ul_cp_burst.end_ramp_period),
-    #                                           (ul_cp_burst.start_ramp_period, ul_cp_burst.end_ramp_period))
-
-    # # Demonstrate .iq file saving ability
-    # data = np.vstack((I_real, Q_real))
-    # tetraUtil.save_burst_iqfile(data, "iq_files\iqData.iq", endian="little")
-    # i_data, q_data = tetraUtil.read_burst_iqfile("iq_files\iqData.iq", msb_aligned=True, endian="little")
-    # I_real = i_data.copy()
-    # Q_real = q_data.copy()
-
-    # scale = float((1 << tetraUtil.NUMBER_OF_FRACTIONAL_BITS))
-
-    # I_real = I_real.astype(np.float64) / scale
-    # Q_real = Q_real.astype(np.float64) / scale
-    # yreal = (I_real) + 1.0j*(Q_real)
-    # yreal = yreal.astype(np.complex64)
-
-    # yideal = I_ideal + 1.0j*Q_ideal
-    # yideal = yideal.astype(np.complex64)
-
-    # Fs = tetraConstants.TX_BB_SAMPLING_FACTOR * tetraTx.TETRA_SYMBOL_RATE
-    # # Envelope comparison
-    # power_envelope(yreal, yideal, Fs)
-
-    # # Spectrum comparison
-    # spectrum_and_acpr(yreal, yideal, Fs)
 
 if __name__ == '__main__':
     main()

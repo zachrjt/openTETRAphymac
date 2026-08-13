@@ -115,13 +115,19 @@ class BurstBlock():
     logical_channels: tuple[LogicalChannelVD, ...] = field(compare=False)
     logical_ch_block_indices: tuple[int, ...] = field(compare=False)
 
-    subslot: bool = field(compare=False)
+    subslot_burst: bool = field(compare=False)
     stream_position: StreamPosition = field(compare=False)
     forced: bool = field(compare=False)
+
+    sn_0_bit_index: int
+    sn_max_bit_index: int
+    sn_0_sample_index: int
+    sn_max_sample_index: int
 
     modulation_bits: NDArray[uint8] = field(compare=False)
     modulation_symbols: NDArray[complex64] | None = field(compare=False)
     samples: NDArray[complex128] | None = field(compare=False)
+    samples_rate: int
 
     def __init__(self, burst: Burst, logical_channels: tuple[LogicalChannelVD, ...],
                  burst_indices: tuple[int, ...], stream_position: StreamPosition,
@@ -155,12 +161,19 @@ class BurstBlock():
                              f"{(self.burst.start_ramp_period, self.burst.end_ramp_period)}, unexpected")
 
         self.stream_position = stream_position
-        self.subslot = self.burst.subslot_width == 1
+        self.subslot_burst = self.burst.subslot_width == 1
 
         self.modulation_bits = modulation_bits
 
+        self.sn_0_bit_index = burst.start_ramp_period
+        self.sn_max_bit_index = burst.start_ramp_period + burst.sn_max
+
+        self.sn_0_sample_index = burst.start_ramp_period
+        self.sn_max_sample_index = burst.start_ramp_period + burst.sn_max
+
         self.modulation_symbols = None
         self.samples = None
+        self.samples_rate = 0
 
     @property
     def has_samples(self):
