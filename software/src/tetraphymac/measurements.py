@@ -17,14 +17,23 @@ import matplotlib.pyplot as plt
 
 from .constants import TETRA_SYMBOL_RATE
 
-ACPR_OFFSETS_TETRA_SPEC_DICT = {"25 kHz": (25E3, -55, -36), "-25 kHz": (-25E3, -55, -36),
-                                "50 kHz": (50E3, -65, -36), "-50 kHz": (-50E3, -65, -36),
-                                "75 kHz": (75E3, -65, -36), "-75 kHz": (-75E3, -65, -36)}
+ACPR_OFFSETS_TETRA_SPEC_DICT_700MHZ_1W = {"25 kHz": (25E3, -55, -36), "-25 kHz": (-25E3, -55, -36),
+                                          "50 kHz": (50E3, -65, -36), "-50 kHz": (-50E3, -65, -36),
+                                          "75 kHz": (75E3, -65, -36), "-75 kHz": (-75E3, -65, -36)}
 
-WIDEBAND_NOISE_TETRA_SPEC_DICT = {"100 kHz to 250 kHz": ((100E3, 250E3), -74, -55),
-                                  "-100 kHz to -250 kHz": ((-250E3, -100E3), -74, -55),
-                                  "250 kHz to 500 kHz": ((250E3, 500E3), -80, -55),
-                                  "-250 kHz to 500 kHz": ((-500E3, -250E3), -80, -55)}
+ACPR_OFFSETS_TETRA_SPEC_DICT_700MHZ_3W = {"25 kHz": (25E3, -60, -36), "-25 kHz": (-25E3, -60, -36),
+                                          "50 kHz": (50E3, -70, -36), "-50 kHz": (-50E3, -70, -36),
+                                          "75 kHz": (75E3, -70, -36), "-75 kHz": (-75E3, -70, -36)}
+
+WIDEBAND_NOISE_TETRA_SPEC_DICT_700MHZ_1W = {"100 kHz to 250 kHz": ((100E3, 250E3), -74, -55),
+                                            "-100 kHz to -250 kHz": ((-250E3, -100E3), -74, -55),
+                                            "250 kHz to 500 kHz": ((250E3, 500E3), -80, -55),
+                                            "-250 kHz to 500 kHz": ((-500E3, -250E3), -80, -55)}
+
+WIDEBAND_NOISE_TETRA_SPEC_DICT_700MHZ_3W = {"100 kHz to 250 kHz": ((100E3, 250E3), -74, -55),
+                                            "-100 kHz to -250 kHz": ((-250E3, -100E3), -74, -55),
+                                            "250 kHz to 500 kHz": ((250E3, 500E3), -85, -55),
+                                            "-250 kHz to 500 kHz": ((-500E3, -250E3), -85, -55)}
 
 WIDEBAND_NOISE_SWEEP_OFFSET = 12.5e3
 
@@ -138,7 +147,7 @@ def tx_acpr_measurement(tx_data: NDArray[complex64], sn0: int, snmax: int,
     results_dict = {"0 Hz": (0.0, float(round(p0_dbm, 2)), "None", True)}
     t = arange(tx_data.shape[1], dtype=float64)
 
-    for band, value in ACPR_OFFSETS_TETRA_SPEC_DICT.items():
+    for band, value in ACPR_OFFSETS_TETRA_SPEC_DICT_700MHZ_3W.items():
         # 2. Shift data to align at frequency offset as 0Hz
         lo_vector = exp(-1j * (2*pi*value[0]) * t/sample_rate)
         band_pad = pad(tx_data.copy() * lo_vector[None, :], ((0, 0), (rrc_gd, rrc_gd)), 'constant')
@@ -232,7 +241,7 @@ def tx_wideband_noise_measurement(tx_data: NDArray[complex64], sn0: int, snmax: 
     results_dict = {"0 Hz": (0.0, float(round(p0_dbm, 2)), "None", True)}
     t = arange(tx_data.shape[1], dtype=float64)
 
-    for band, value in WIDEBAND_NOISE_TETRA_SPEC_DICT.items():
+    for band, value in WIDEBAND_NOISE_TETRA_SPEC_DICT_700MHZ_3W.items():
         # Instead of measuring at a single point we must measure at multiple points overlaping across the band, and
         # report the worst case value
         num_steps = int((round(value[0][1] - value[0][0]) / WIDEBAND_NOISE_SWEEP_OFFSET)) + 1

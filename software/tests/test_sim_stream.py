@@ -254,9 +254,9 @@ def test_continuous_with_prior_behaviour(name, prior_burst_type, prior_length,
 
 
 def test_continuous_time_behaviour():
-    # In this test we want to ensure that if if previously scheduled bursts are completely compatible with the currently
-    # ones attempting to be scheduled, because of a time gap in scheduling no contiunity occurs between them because 
-    # they are not contiguous even if subsequent, also verifys that scheduled schedules at requested times
+    # In this test we want to ensure that if preceeding scheduled bursts are compatible in terms of continuity with the
+    # ones attempting to be scheduled, because of a time gap in scheduling, that no contiunity will occur between them
+    # because they are not contiguous even if subsequent; it also verifys that scheduling happens at requested times
     tetra_streamer = tetraStream.BurstStreamBuilder()
     prior_burst_type = tetraPhy.NormalUplinkBurst
     prior_burst_channels = get_default_burst_channels(prior_burst_type, 2)

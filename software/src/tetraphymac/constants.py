@@ -81,6 +81,7 @@ class VDBurstTypes(str, Enum):
     CONT_NORMAL_DOWNLINK_BURST = "CNDB"
     DISCONT_SYNCH_DOWNLINK_BURST = "DSB"
     DISCONT_NORMAL_DOWNLINK_BURST = "DNDB"
+    SIMULATION_NULL_BURST = "NULL"
 
 #############################################
 # LOGICAL CHANNEL CONSTANTS

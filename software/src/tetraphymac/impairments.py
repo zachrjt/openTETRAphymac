@@ -18,6 +18,11 @@ from scipy.signal.windows import blackmanharris
 from .constants import TETRA_SYMBOL_RATE, TIMESLOT_BIT_LENGTH
 
 PN_SIMULATION_CROSS_OVER_POINTS = (2.0E3, 8.0E3)  # The filter cross over points for the low and high band FIR's
+PN_SIMULATION_LOW_UPSAMPLE_FACTOR = 150           # The upsampling factor from the low-band phase noise simulation
+                                                  # to `TETRA_TX_SIMULATION_SAMPLE_RATE`
+PN_SIMULATION_LOW_NUM_POINTS =  2**14
+PN_SIMULATION_HIGH_UPSAMPLE_FACTOR = 4
+PN_SIMULATION_HIGH_NUM_POINTS = 2**12
 
 ###################################################################################################
 
@@ -85,7 +90,7 @@ def gen_phase_noise_mask_fir(mask: dict[str, Tuple[float, float]], f_s: float,
                              low_factor: int = 150, high_factor: int = 4,
                              low_n_h: int = 8192, high_n_h: int = 2048):
     """
-    Generates two FIR filter coefficent arrays, informally: low and high, that each approxmate the spectral shape of the
+    Generates two FIR filter coefficent arrays, informally: low and high, that each approxmate the spectral shape: mask,
     passed in the low [0, 8000] and high [2000, 1E6] regions of the passed phase noise mask.
 
     The FIR filters are designed to work at their respective sampling rates: f_high = f_s // high_factor and
@@ -423,7 +428,7 @@ class PhaseNoiseSimulator:
     upsampling and adding together to reach the full simulation rate.
 
     Note: A result of the technique used is that low and high frequency offsets (below 2000 and above 8000) are
-    indepedent.
+    statistically indepedent.
 
     Caution: Since SSB masks contain large dynamic range (10's of db across decades of frequencies),
     PhaseNoiseSimulator works best when passing ssb masks whose points are quasi-decade in frequency, with slopes of
@@ -478,12 +483,11 @@ class PhaseNoiseSimulator:
         self.low_n_h = 2**14
         self.high_n_h = 2**12
 
-        # Buffer size has been set to a common factor of 600, minus 1, to make bookkeeping easy while support a decent
-        # number of lookahead samples (~52us), it does not increase processing amount required at all since the samples
+        # Buffer size has been set to a common factor of at least 40 base rate samples (x640 upsampling factor)
         # are just keep in memory to have a "deterministic" or known in this case, output for future data
-        self._low_output_buffer = empty(shape=(self.low_factor*150)-1, dtype=complex128)
+        self._low_output_buffer = empty(shape=(self.low_factor*172)-1, dtype=complex128)
         self.low_buffer_len = 0
-        self._high_output_buffer = empty(shape=(self.high_factor*4)-1, dtype=complex128)
+        self._high_output_buffer = empty(shape=(self.high_factor*6450)-1, dtype=complex128)
         self.high_buffer_len = 0
 
         if seed_seq is None:
