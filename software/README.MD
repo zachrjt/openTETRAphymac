@@ -1,5 +1,5 @@
 # Overview
-This directory contains the python TETRA code module and associated tests for simulating TETRA V1.0 (per EN 300 393-2 2.4.2) MAC and physical layers.
+This directory contains the python TETRA code module and associated tests for simulating TETRA V1.0 (per EN 300 393-2 2.5.1 (July 2005)) MAC and physical layers.
 
 
 # Current State
@@ -12,9 +12,11 @@ The current implementation implements the following in the tetraphymac module:
 
 
 # In Progress Work
-1. Test Reciever for verifying transmit performance
-3. Reciever simulation, modeling syncrhonization and decoding
+1. Major updates to functionality of `transmitter.py` to shift to block based processing at the IQ data level
+2. Test Reciever for verifying transmit performance (EVM, power)
+3. Reciever simulation, modeling synchronization and decoding
 
-# Further Goals
-1. Adding iq gain, offset, and phase imbalance calibration loop to simulator as present in hw design and alreadying included in tx impairments
-2. Upper MAC implementation and LCC, since burst generation at the timeslot level is complete, next is handling higher level MAC implementation to build real frames
+# Future Goals
+1. Adding iq gain, offset, and quadrature error calibration loop to simulator.
+2. Improvements to Rx simulator to include adjacent channel CW interferers.
+3. Upper MAC implementation and LCC, since burst generation at the timeslot level is complete, next is handling higher level MAC implementation to build real frames
