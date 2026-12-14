@@ -13,7 +13,8 @@ and that there exists a `.force_calibration()` method that will perform a calibr
 terms as best as possible, the calibration method/implementation does not have to follow the exact end HW
 implementation but should follow closely in method.
 """
-from numpy import arange, array as np_array, complex128, cos, exp, float64, int64, mean, pi, polyfit, sin, sqrt, zeros
+from numpy import arange, array as np_array, complex128, cos, exp, float64, int64, mean, pi, polyfit, sin, sqrt, \
+                  zeros, empty
 from numpy.random import PCG64, Generator, SeedSequence
 from numpy.typing import NDArray
 
@@ -58,6 +59,9 @@ class RealisticTETRADAC:
     q_ch_offset_correction: float
     i_ch_gain_correction: float
     q_ch_gain_correction: float
+
+    i_ch_dac_inl_dnl_noise_buffer: None | NDArray[float64]
+    q_ch_dac_inl_dnl_noise_buffer: None | NDArray[float64]
 
     def __init__(self, seed_seq: SeedSequence | None = None,
                  apply_i_q_error: bool = True,
@@ -111,18 +115,30 @@ class RealisticTETRADAC:
             self._i_ch_gain_err = self._q_ch_gain_err.copy()
             self._i_ch_gain_err += self._i_ch_generator.uniform(-self._abs_gain_match_error,
                                                                 self._abs_gain_match_error, 1)
+        self.i_ch_dac_inl_dnl_noise_buffer = None
+        self.q_ch_dac_inl_dnl_noise_buffer = None
 
     def dac_conversion(self, i_ch: NDArray[int64],
                        q_ch: NDArray[int64],
+                       valid_input_length: int | None = None,
                        correction: bool = True) -> tuple[NDArray[float64], NDArray[float64]]:
         """
         Converts baseband processed data in Q17 format to DAC codes and then to float values with realistic DAC
         non-linearities
         """
+        if valid_input_length is None:
+            valid_input_length = i_ch.size
+        else:
+            if valid_input_length > i_ch.size or valid_input_length < 0:
+                raise ValueError("Expected `valid_input_length` to be at most the size of data or 0,"
+                                 f" got: {valid_input_length} for data size: {i_ch.size}")
+        if i_ch.size != q_ch.size:
+            raise ValueError(f"Size of I ch. is: {i_ch.size}, expected same for Q ch. but got: {q_ch.size}")
+
         # 1. Convert Q17 data to 10bits for DAC
-        i_dac_bits = q17_rounding(i_ch.copy().astype(int64),
+        i_dac_bits = q17_rounding(i_ch.astype(int64),
                                   "rti", self.BB_DSP_FRACTIONAL_BIT_WIDTH - (self.DAC_BIT_DEPTH-1))
-        q_dac_bits = q17_rounding(q_ch.copy().astype(int64),
+        q_dac_bits = q17_rounding(q_ch.astype(int64),
                                   "rti", self.BB_DSP_FRACTIONAL_BIT_WIDTH - (self.DAC_BIT_DEPTH-1))
 
         # 2. Convert to float64 values
@@ -157,8 +173,63 @@ class RealisticTETRADAC:
             q_a = min(inl - dnl, inl + dnl) / 2**(OPENTETRAPHYMAC_HW_DAC_BIT_NUMBER - 1)
             q_b = max(inl - dnl, inl + dnl) / 2**(OPENTETRAPHYMAC_HW_DAC_BIT_NUMBER - 1)
 
-            i_float_data += self._i_ch_generator.uniform(i_a, i_b, len(i_float_data))
-            q_float_data += self._q_ch_generator.uniform(q_a, q_b, len(q_float_data))
+            #  Handle look ahead buffer
+            n_samples = i_ch.size
+            if self.i_ch_dac_inl_dnl_noise_buffer is None:
+                buffer_len = 0
+            else:
+                buffer_len = self.i_ch_dac_inl_dnl_noise_buffer.size
+            generate_len = max(0, n_samples - buffer_len)
+            buffer_used = min(buffer_len, n_samples)
+
+            # accounting variables for what samples from which array (old buffer or generate) must be saved
+            old_remaining = max(0, buffer_len - valid_input_length)
+            generate_consumed = max(0, valid_input_length - buffer_len)
+            generate_remaining = generate_len - generate_consumed
+
+            # Allocate the noise array
+            i_ch_inl_dnl_noise = empty(shape=n_samples, dtype=float64)
+            q_ch_inl_dnl_noise = empty(shape=n_samples, dtype=float64)
+
+            # Prepend the buffer data as needed
+            if buffer_used > 0 and (self.i_ch_dac_inl_dnl_noise_buffer is not None and
+                                    self.q_ch_dac_inl_dnl_noise_buffer is not None):
+                i_ch_inl_dnl_noise[:buffer_used] = self.i_ch_dac_inl_dnl_noise_buffer[:buffer_used]
+                q_ch_inl_dnl_noise[:buffer_used] = self.q_ch_dac_inl_dnl_noise_buffer[:buffer_used]
+
+            # Generate extra noise samples and postpend as needed
+            y_i: NDArray[float64] | None = None
+            y_q: NDArray[float64] | None = None
+            if generate_len > 0:
+                y_i = self._i_ch_generator.uniform(i_a, i_b, generate_len)
+                y_q = self._q_ch_generator.uniform(q_a, q_b, generate_len)
+
+                i_ch_inl_dnl_noise[buffer_used:] = y_i
+                q_ch_inl_dnl_noise[buffer_used:] = y_q
+
+            # Copy lookahead data samples into buffer or handle as needed if no lookahead
+            buffer_size = old_remaining + generate_remaining
+            if buffer_size > 0:
+                new_i_buffer = empty(shape=buffer_size, dtype=float64)
+                new_q_buffer = empty(shape=buffer_size, dtype=float64)
+                # Copy any remaining buffer data
+                if old_remaining and (self.i_ch_dac_inl_dnl_noise_buffer is not None and
+                                      self.q_ch_dac_inl_dnl_noise_buffer is not None):
+                    new_i_buffer[:old_remaining] = self.i_ch_dac_inl_dnl_noise_buffer[valid_input_length: buffer_len]
+                    new_q_buffer[:old_remaining] = self.q_ch_dac_inl_dnl_noise_buffer[valid_input_length: buffer_len]
+                # Add any new generated buffer data
+                if generate_remaining > 0 and y_i is not None and y_q is not None:
+                    new_i_buffer[old_remaining:] = y_i[generate_consumed:]
+                    new_q_buffer[old_remaining:] = y_q[generate_consumed:]
+
+                self.i_ch_dac_inl_dnl_noise_buffer = new_i_buffer
+                self.q_ch_dac_inl_dnl_noise_buffer = new_q_buffer
+            else:
+                self.i_ch_dac_inl_dnl_noise_buffer = None
+                self.q_ch_dac_inl_dnl_noise_buffer = None
+
+            i_float_data += i_ch_inl_dnl_noise
+            q_float_data += q_ch_inl_dnl_noise
 
             q_copy = q_float_data.copy() * (10 ** (self._db_ch_crosstalk/20))
             q_float_data += (i_float_data.copy() * (10 ** (self._db_ch_crosstalk/20)))
@@ -312,8 +383,8 @@ class RealisticTETRAQuadratureMixer:
         self._channel_gain_correction = 1.0
 
         # For the modulator a basic +/-1mV error offset is assumed here
-        self._i_ch_offset_error = self._i_q_error_generator.uniform(-0.01, 0.01)
-        self._q_ch_offset_error = self._i_q_error_generator.uniform(-0.01, 0.01)
+        self._i_ch_offset_error = self._i_q_error_generator.uniform(-0.001, 0.001)
+        self._q_ch_offset_error = self._i_q_error_generator.uniform(-0.001, 0.001)
         self._i_ch_offset_correction = 0.0
         self._q_ch_offset_correction = 0.0
 
@@ -365,8 +436,7 @@ class RealisticTETRAQuadratureMixer:
         if self.apply_quadrature_correction_state and correction:
             phase_term += self._quadrature_phase_correction
         if self.apply_quadrature_correction_state or self.apply_quadrature_error_state:
-            i_original = i_ch.copy()
-            i_ch[:] = i_original - (q_ch * sin(phase_term))
+            i_ch -= q_ch * sin(phase_term)
             q_ch *= cos(phase_term)
 
         # 3. Apply carrier leakage
@@ -390,3 +460,11 @@ class RealisticTETRAQuadratureMixer:
 
     def force_calibration(self) -> None:
         pass
+
+
+class RealisticTETRAblockAmplifier:
+    """
+    RealisticTETRAblockAmplifier is class that implements a gain stage with its non-idealities.
+    """
+    def __init__(self) -> None:
+        raise NotImplementedError

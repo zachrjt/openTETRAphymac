@@ -11,13 +11,14 @@ Allows for comparision of BER, MER, EVM at the end of TX->CH->RX chain without e
 import textwrap
 from bisect import bisect_left
 from dataclasses import dataclass, field
+from typing import Self
 
 from numpy.typing import NDArray
-from numpy import uint8, complex128, complex64
+from numpy import uint8, complex128, complex64, zeros
 
 from .physical_channels import Burst, PhysicalChannel, TDMATime, RFCarrier, NormalUplinkBurst, \
                                NormalContDownlinkBurst, SyncContDownlinkBurst, SyncDiscontDownlinkBurst, \
-                               NormalDiscontDownlinkBurst
+                               NormalDiscontDownlinkBurst, SimulationNonActiveTxSubslotBurst, SimulationNonActiveTxBurst
 from .logical_channels import LogicalChannelVD
 from .constants import StreamPosition, PhysicalChannelType, OPENTETRAPHYMAC_DEFAULT_DL_FREQUENCY, \
                        OPENTETRAPHYMAC_DEFAULT_UL_FREQUENCY, TIMESLOT_SUBSLOT_LENGTH, BurstContinuity, \
@@ -43,6 +44,31 @@ TETRA_BURST_TYPES_THAT_SUPPORT_CONTINUITY = (NormalUplinkBurst, NormalContDownli
 
 class ScheduledBurstCollisionError(Exception):
     """Raised when an attempt to schedule a burst happens that collides with already scheduled burst(s)"""
+
+
+class InsufficentBurstBlocksProvidedForStreamingError(Exception):
+    """Raised when a continuous burst is passed but no subsequent burst is passed with it to provide lookahead
+    for streaming purposes"""
+
+
+class NoBurstBlocksApplicableInListToTransmit(Exception):
+    """Raised when an `RFtransmitter` object is called to transmit bursts from a list of `BurstBlocks` but none of the
+    list `BurstBlock`'s have empty data structures, i.e. can be transmitted, or for other reasons"""
+
+
+class UntransmittedBurstBlocksFollowedByTransmittedBurstBlocks(Exception):
+    """Raised when an `RFtransmitter` object is called to transmit bursts from a list of `BurstBlocks`, but within the
+    list untransmitted blocks are followed, when ordered, by blocks that have already been transmitted.
+    """
+
+
+class InvalidBurstBlockContinuityError(Exception):
+    """Raised within a passed list `BurstBlock`'s to an `RFtransmitter` object, either 1. Discontinuity in terms of
+    `StreamPosition` i.e. `MIDDLE_BURST` followed by `START_BURST`, or 2. Temporal discontinuity in the timing of passed
+    `BurstBlocks`'s, i.e. `MIDDLE_BURST` followed by `MIDDLE_BURST` but the timeslots are not contiguous.
+
+    This most likely occurs because a caller created a `BurstBlock` list without the use of `BurstStreamBuilder`.
+    """
 
 
 def _validate_stream_position(ramp_indices: tuple[int, int], stream_position: StreamPosition) -> bool:
@@ -89,7 +115,7 @@ class BurstBlock():
          sorting, and handling when dealing with multiple MS's or BS's
         2. They contain the original input data; the crc'ed, encoded, interleaved, logical channel data;
          burst modulation bit sequence; modulation symbol sequence; and the transmitted/receiver data. This means
-         it is very easier to handle BER, MER, and other comparisions as the data moves through the transmitter-reciever
+         it is very easy to handle BER, MER, and other comparisions as the data moves through the transmitter-reciever
          chain
 
     **Usage**:
@@ -102,20 +128,21 @@ class BurstBlock():
          standalone `transmitter` instance or MS or BS instance to transmit.
             - In this stage, the resulting `transmitter` will generate and add `modulation_symbols` and tx `samples`
 
-        - A transmitted `BurstBlock` intend to be receiver by a target receiver can be affected by a channel by
-         passing it to a `ChannelSimulator` instance built for that transmiter->receiver RF link.
+        - A transmitted `BurstBlock` intend to be received by a target receiver can be affected by a channel by
+         passing it to a `ChannelSimulator` instance built for that transmitter->receiver RF link.
             - In this stage, the `samples` get applied propgation losses, doppler spread, delay and delay co-channel
-              ISI, and adjacent channel interference from CW's or TETRA signals.
+              ISI, and adjacent channel interference from CW's or other TETRA signals.
 
         - A channel affected, transmitted, `BurstBlock` is then received by a `Receiver` instance, either standalone
          or within a BS/MS. The receiver attempts to receive and demodulate the signal and is able to compare the
-         demodulated bits and messages against the content within the `BurstBlock`
+         demodulated bits and messages against the original content within the `BurstBlock` for simulation purposes
     """
     burst: Burst = field(compare=True)
     logical_channels: tuple[LogicalChannelVD, ...] = field(compare=False)
     logical_ch_block_indices: tuple[int, ...] = field(compare=False)
 
     subslot_burst: bool = field(compare=False)
+    null_burst: bool = field(compare=False)
     stream_position: StreamPosition = field(compare=False)
     forced: bool = field(compare=False)
 
@@ -129,9 +156,12 @@ class BurstBlock():
     samples: NDArray[complex128] | None = field(compare=False)
     samples_rate: int
 
-    def __init__(self, burst: Burst, logical_channels: tuple[LogicalChannelVD, ...],
-                 burst_indices: tuple[int, ...], stream_position: StreamPosition,
-                 modulation_bits: NDArray[uint8]):
+    lookahead_samples: NDArray[complex128] | None = field(compare=False)
+
+    def __init__(self, burst: Burst, logical_channels: tuple[LogicalChannelVD, ...] | None,
+                 burst_indices: tuple[int, ...] | None, stream_position: StreamPosition,
+                 modulation_bits: NDArray[uint8] | None,
+                 null_burst: bool = False):
         """
         Initialzes a BurstBlock data object using the input arguments
 
@@ -148,32 +178,66 @@ class BurstBlock():
         :param modulation_bits: The output modulation bits from `burst.construct_burst_sequence(..)`
         :type modulation_bits: NDArray[uint8]
         """
-        self.burst = burst
-        self.forced = burst.forced
-        self.logical_channels = logical_channels
-        if len(self.logical_channels) != len(burst_indices):
-            raise ValueError(f"Passed tuple of size: {len(self.logical_channels)},"
-                             f" but given burst_indices of size: {len(burst_indices)}, expected same.")
-        self.logical_ch_block_indices = burst_indices
+        # Non-null burst initialization section:
+        if (null_burst is False and logical_channels is not None and burst_indices is not None
+           and modulation_bits is not None):
 
-        if not _validate_stream_position((self.burst.start_ramp_period, self.burst.end_ramp_period), stream_position):
-            raise ValueError(f"Passed stream position of: {stream_position}, but ramping indices were:"
-                             f"{(self.burst.start_ramp_period, self.burst.end_ramp_period)}, unexpected")
+            self.burst = burst
+            self.forced = burst.forced
+            self.null_burst = null_burst
+            self.logical_channels = logical_channels
+            if len(self.logical_channels) != len(burst_indices):
+                raise ValueError(f"Passed tuple of size: {len(self.logical_channels)},"
+                                 f" but given burst_indices of size: {len(burst_indices)}, expected same.")
+            self.logical_ch_block_indices = burst_indices
 
-        self.stream_position = stream_position
-        self.subslot_burst = self.burst.subslot_width == 1
+            if not _validate_stream_position((self.burst.start_ramp_period,
+                                              self.burst.end_ramp_period), stream_position):
+                raise ValueError(f"Passed stream position of: {stream_position}, but ramping indices were:"
+                                 f"{(self.burst.start_ramp_period, self.burst.end_ramp_period)}, unexpected")
 
-        self.modulation_bits = modulation_bits
+            self.stream_position = stream_position
+            self.subslot_burst = self.burst.subslot_width == 1
 
-        self.sn_0_bit_index = burst.start_ramp_period
-        self.sn_max_bit_index = burst.start_ramp_period + burst.sn_max
+            self.modulation_bits = modulation_bits
 
-        self.sn_0_sample_index = burst.start_ramp_period
-        self.sn_max_sample_index = burst.start_ramp_period + burst.sn_max
+            self.sn_0_bit_index = burst.start_ramp_period
+            self.sn_max_bit_index = burst.start_ramp_period + burst.sn_max
 
-        self.modulation_symbols = None
-        self.samples = None
-        self.samples_rate = 0
+            self.sn_0_sample_index = burst.start_ramp_period
+            self.sn_max_sample_index = burst.start_ramp_period + burst.sn_max
+
+            self.modulation_symbols = None
+            self.samples = None
+            self.samples_rate = 0
+
+            self.lookahead_samples = None
+        elif null_burst:
+            # Null burst initialization section:
+            self.burst = burst
+            self.forced = burst.forced
+            self.null_burst = null_burst
+            self.logical_channels = tuple()
+
+            self.stream_position = stream_position
+            self.subslot_burst = self.burst.subslot_width == 1
+
+            self.modulation_bits = zeros(shape=burst.sn_max, dtype=uint8)
+
+            self.sn_0_bit_index = burst.start_ramp_period
+            self.sn_max_bit_index = burst.start_ramp_period + burst.sn_max
+
+            self.sn_0_sample_index = burst.start_ramp_period
+            self.sn_max_sample_index = burst.start_ramp_period + burst.sn_max
+
+            self.modulation_symbols = None
+            self.samples = None
+            self.samples_rate = 0
+
+            self.lookahead_samples = None
+
+        else:
+            raise ValueError("Passed a None argument to BurstBlock init despite null_burst being False")
 
     @property
     def has_samples(self):
@@ -181,6 +245,13 @@ class BurstBlock():
         True if `samples` of this BurstBlock instance is populated, i.e. has been transmitted, False otherwise
         """
         return self.samples is not None
+
+    @property
+    def has_lookahead(self):
+        """
+        True if `lookahead_samples` of this BurstBlock instance is populated, False otherwise
+        """
+        return self.lookahead_samples is not None
 
     @property
     def has_symbols(self):
@@ -224,18 +295,78 @@ class BurstBlock():
         """
         return self.burst.rf_carrier
 
+    def within_same_timeslot(self, other: Self) -> bool:
+        """
+        Whether the burst is in the same timeslot as another burst (useful for subslot pairing)
+        """
+        return self.burst.start_time.is_same_timeslot(other.start_time)
+
+    def is_adjacent_timeslot(self, other: Self) -> bool:
+        """
+        Whether the burst is in an adjacent/bordering timeslot as another burst
+        """
+        return self.burst.start_time.is_adjacent_timeslot(other.burst.start_time)
+
+    def is_subsequent_timeslot(self, other: Self) -> bool:
+        """
+        Whether the burst follows another burst in time immediately, i.e. contiguous
+        """
+        return other.burst.end_time == self.burst.start_time
+
     def __repr__(self) -> str:
         r_str = f"BurstBlock, burst type:{self.burst.__class__.__name__},"
         r_str += f" link direction={self.burst.link_direction.value}, channel type={self.burst.phy_channel_type.value},"
         r_str += f" RF carrier number: {self.burst.rf_carrier.channel_number},"
         r_str += f" stream position={self.stream_position.value}, logical channels="
-        r_str += f"({self.logical_channels[0]}"
-        for i in range(1, len(self.logical_channels)):
-            r_str += f",{self.logical_channels[i]}"
-        r_str += "),"
+        if not self.null_burst:
+            r_str += f"({self.logical_channels[0]}"
+            for i in range(1, len(self.logical_channels)):
+                r_str += f",{self.logical_channels[i]}"
+            r_str += "),"
+        else:
+            r_str += "(Null Burst),"
         r_str += f" Start Time: {self.burst.start_time} -- End Time: {self.burst.end_time}"
         r_str = textwrap.fill(r_str, width=100)
         return r_str
+
+    def get_metadata(self) -> "BurstBlockMetadata":
+        return BurstBlockMetadata(
+            start_time=self.start_time.copy(),
+            end_time=self.end_time.copy(),
+            stream_position=self.stream_position,
+            subslot_burst=self.subslot_burst,
+            null_burst=self.null_burst,
+            forced=self.forced
+        )
+
+
+@dataclass(slots=True, frozen=True)
+class BurstBlockMetadata:
+    start_time: TDMATime
+    end_time: TDMATime
+    stream_position: StreamPosition
+    subslot_burst: bool
+    null_burst: bool
+    forced: bool
+
+    def within_same_timeslot(self, other: BurstBlock | Self) -> bool:
+        """
+        Whether the burst is in the same timeslot as another burst (useful for subslot pairing)
+        """
+        return self.start_time.is_same_timeslot(other.start_time)
+
+    def is_adjacent_timeslot(self, other: BurstBlock | Self) -> bool:
+        """
+        Whether the burst is in an adjacent/bordering timeslot as another burst
+        """
+        return self.start_time.is_adjacent_timeslot(other.start_time)
+
+    def is_subsequent_timeslot(self, other: BurstBlock | Self) -> bool:
+        """
+        Whether the burst follows another burst in time immediately, i.e. contiguous
+        """
+        return other.end_time == self.start_time
+
 
 ###################################################################################################
 
@@ -807,4 +938,193 @@ class BurstStreamBuilder():
             # 2. Insert blocks into queue
             insert_index = bisect_left(self._queue, blocks[0])
             self._queue[insert_index:insert_index] = blocks
+
+
+###################################################################################################
+
+def identify_null_burst_block_list_periods(burst_blocks: list[BurstBlock],
+                                           start_time: TDMATime | None = None) -> list[tuple[TDMATime, TDMATime, int]]:
+    """
+    Function designed to iterate over a list of ordered scheduled `BurstBlock`'s to find time/sub-slots when there is no
+    active burst occuring. Returns these periods in the form of a list of tuples of (start_time, end_time, index).
+    Used within `RFtransmitter`.
+    """
+    null_periods: list[tuple[TDMATime, TDMATime, int]] = []
+
+    # General concept is we loop over each `BurstBlock`'s end time and start times to find if there is a gap
+    # this will detect both gaps that are subslot in length and full timeslot in length. But we do not fill them
+    previous_end_time = start_time  # passed `start_time` typically comes from the callers last tx block stored end time
+    for index, block in enumerate(burst_blocks):
+        if previous_end_time is not None:
+            if block.start_time > previous_end_time:
+                null_periods.append((previous_end_time.copy(),
+                                     block.start_time.copy(),
+                                     index))
+
+        previous_end_time = block.end_time
+
+    return null_periods
+
+###################################################################################################
+
+
+def insert_null_bursts_into_burst_block_list(burst_blocks: list[BurstBlock],
+                                             null_period_list: list[tuple[TDMATime,
+                                                                          TDMATime, int]]) -> list[BurstBlock]:
+    """
+    Function designed to iterate over a list of ordered scheduled `BurstBlock`'s given a list of the insertion indicies
+    and start / end times, received from `identify_null_burst_block_list_periods`, and insert null transmission
+    `BurstBlock`'s.
+
+    NOTE: Assumes the link direction is consistent throughout the list
+    NOTE: Assumes the rf carrier is consistent throughout the list
+    Used within `RFtransmitter`.
+    """
+    if not null_period_list:
+        return burst_blocks.copy()
+
+    new_burst_blocks: list[BurstBlock] = []
+    null_period_list_index = 0
+    # Assumes the link direction and rf carrier is consistent for a list of bursts
+    list_link_direction = burst_blocks[0].burst.link_direction
+    list_rf_carrier = burst_blocks[0].burst.rf_carrier
+
+    null_phy_channel = PhysicalChannel(PhysicalChannelType.UNASGN_CHANNEL, carrier=list_rf_carrier)
+    for index, burst in enumerate(burst_blocks):
+        if null_period_list_index < len(null_period_list):
+            null_start_time, null_end_time, insertion_index = null_period_list[null_period_list_index]
+
+            if insertion_index == index:
+                # insert null periods (detect if null subslot is needed alternatively)
+                # Handle subslot at start of null period
+                if null_start_time.subslot == 2:
+                    # Leading null burst occupies SSN2
+                    phy_sub_burst = SimulationNonActiveTxSubslotBurst(null_phy_channel, null_start_time,
+                                                                      link_direction=list_link_direction)
+                    subslot_burst = BurstBlock(phy_sub_burst, None, None, StreamPosition.ISOLATED_BURST, None,
+                                               null_burst=True)
+                    new_burst_blocks.append(subslot_burst)
+                    null_start_time = null_start_time + 1
+
+                # Handle subslot at end of null period
+                append_null_subslot_flag = False
+                if null_end_time.subslot == 2:
+                    # trailing null burst occupies ssn1, ending at ssn2
+                    null_end_time = null_end_time - 1
+                    append_null_subslot_flag = True
+
+                num_null_timeslots = (null_end_time - null_start_time) // TIMESLOT_SUBSLOT_LENGTH
+
+                for _ in range(num_null_timeslots):
+                    phy_full_burst = SimulationNonActiveTxBurst(null_phy_channel, null_start_time,
+                                                                link_direction=list_link_direction)
+                    full_burst = BurstBlock(phy_full_burst, None, None, StreamPosition.ISOLATED_BURST, None,
+                                            null_burst=True)
+                    new_burst_blocks.append(full_burst)
+                    null_start_time = null_start_time + TIMESLOT_SUBSLOT_LENGTH
+
+                if append_null_subslot_flag:
+                    phy_sub_burst = SimulationNonActiveTxSubslotBurst(null_phy_channel, null_start_time,
+                                                                      link_direction=list_link_direction)
+                    subslot_burst = BurstBlock(phy_sub_burst, None, None, StreamPosition.ISOLATED_BURST, None,
+                                               null_burst=True)
+                    new_burst_blocks.append(subslot_burst)
+                null_period_list_index += 1
+        new_burst_blocks.append(burst)
+
+    return new_burst_blocks
+
+###################################################################################################
+
+
+def validate_burst_block_list_continuity(burst_blocks: list[BurstBlock]) -> None:
+    """
+    Method validates that within a given `BurstBlock` list, that all blocks have correct continuity.
+    Both in terms of:
+        1. `StreamPosition`: i.e. middle burst followed by middle or end, and not a random start or isolated burst
+        2. Temporal continuity: i.e. two middle bursts are contiguous in time rather than having a random time gap
+    Used within `RFtransmitter`.
+    """
+    preceeding_burst_stream_pos = None
+    for index, block in enumerate(burst_blocks):
+        if index == 0:
+            preceeding_burst_stream_pos = block.stream_position
+            continue
+
+        else:
+            if preceeding_burst_stream_pos in (StreamPosition.START_BURST, StreamPosition.MIDDLE_BURST):
+                if block.stream_position not in (StreamPosition.MIDDLE_BURST, StreamPosition.END_BURST):
+                    # Preceeding burst `StreamPosition` was start or middle, expected middle or end burst type
+                    # to follow, but found start or isolated type, raise exception
+                    raise InvalidBurstBlockContinuityError("Preceeding burst was StreamPosition type:" +
+                                                           f" {preceeding_burst_stream_pos}, but subsequent burst" +
+                                                           f" StreamPosition type is: {block.stream_position}," +
+                                                           f" expected: {StreamPosition.MIDDLE_BURST} or" +
+                                                           f" {StreamPosition.END_BURST}")
+
+                if not block.is_subsequent_timeslot(burst_blocks[index-1]):
+                    # Preceeding burst was start or middle type, regardless of subsequent one, expected the next
+                    # `BurstBlock` to be subsequent/contiguous in time, raise exception
+                    raise InvalidBurstBlockContinuityError("Preceeding burst was StreamPosition type:" +
+                                                           f" {preceeding_burst_stream_pos}, ending at timeslot:" +
+                                                           f" {burst_blocks[index-1].burst.end_time.timeslot}" +
+                                                           " but subsequent burst start timeslot was at " +
+                                                           f" {block.burst.start_time.timeslot}")
+
+            elif preceeding_burst_stream_pos in (StreamPosition.END_BURST, StreamPosition.ISOLATED_BURST):
+                if block.stream_position not in (StreamPosition.START_BURST, StreamPosition.ISOLATED_BURST):
+                    # Preceeding burst `StreamPosition` was end or isolated, expected start or isolated burst type
+                    # to follow, but found middle or end type, raise exception
+                    raise InvalidBurstBlockContinuityError("Preceeding burst was StreamPosition type:" +
+                                                           f" {preceeding_burst_stream_pos}, but subsequent burst" +
+                                                           f" StreamPosition type is: {block.stream_position}," +
+                                                           f" expected: {StreamPosition.START_BURST} or" +
+                                                           f" {StreamPosition.ISOLATED_BURST}")
+
+            preceeding_burst_stream_pos = block.stream_position
+
+###################################################################################################
+
+
+def validate_burst_block_list_ordering(burst_blocks: list[BurstBlock]) -> None:
+    """
+    Method iterates over a list of burst blocks to confirm that burst blocks are ordered and do not overlap in time.
+    Used within `RFtransmitter`.
+    """
+    for index in range(1, len(burst_blocks)):
+        if burst_blocks[index].start_time < burst_blocks[index-1].start_time:
+            raise ValueError("Passed `BurstBlock` list is not ordered in time at indices:" +
+                             f" {index-1} and {index}")
+        if burst_blocks[index].start_time < burst_blocks[index-1].end_time:
+            raise ValueError("Passed `BurstBlock` list contains overlapping bursts in time at indices:" +
+                             f" {index-1} and {index}")
+
+###################################################################################################
+
+
+def find_subslot_pairs_in_burst_block_list(burst_blocks: list[BurstBlock],
+                                           start_index: int, end_index: int) -> dict[int, int]:
+    """
+    Method iterates over a list of ordered burst blocks to find timeslots where two subslot bursts occur, and return
+    their indices in the form of dict[first_subslot_index: second_subslot_index].
+    """
+    subslot_pairs: dict[int, int] = {}
+    for index, block in enumerate(burst_blocks[start_index: end_index]):
+        if block.subslot_burst:
+            # For simulation purposes we only handle entire burst timeslots so we check if subsequent one is
+            # a subslot so we can handle that in burst processing
+            subsequent_burst = burst_blocks[index+1]
+            if subsequent_burst.subslot_burst and block.within_same_timeslot(subsequent_burst):
+                if index not in subslot_pairs.values():
+                    subslot_pairs[index] = index + 1
+                else:
+                    # We would expect that as the `burst_blocks` is ordered and should not have overlaps
+                    # then a single index shall only show up as either a key or value, key if in subslot 1,
+                    # value in subslot 2, if we find a index that shows up as both that implies we have overlap
+                    raise ValueError("Passed burst_blocks has 1 or more subslot bursts that overlap"
+                                     " or are scheduled at same time: \n"
+                                     f"{burst_blocks[start_index: end_index]}")
+
+    return subslot_pairs
+
 ###################################################################################################

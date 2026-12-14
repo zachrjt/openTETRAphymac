@@ -11,7 +11,7 @@ It then constructs the 510 modulation bits for the burst using the logical chann
 phase adjustment bits, etc.
 
 """
-from typing import ClassVar, Protocol, Self
+from typing import ClassVar, Protocol, Self, overload
 from dataclasses import dataclass, field
 from functools import total_ordering
 
@@ -226,7 +226,7 @@ class TDMATime:
         """
         Returns True if current TDMATime object and `other` one are adjacent/bordering timeslots, else False
         """
-        return self.is_same_frame(other) and abs(other.timeslot - self.timeslot) == 1
+        return abs(other.timeslot - self.timeslot) == 1
 
     def copy(self) -> Self:
         return type(self)(absolute_counter=self.absolute_counter)
@@ -238,6 +238,12 @@ class TDMATime:
         t = self.copy()
         t.absolute_counter += other
         return t
+
+    @overload
+    def __sub__(self, other: "TDMATime") -> int: ...
+
+    @overload
+    def __sub__(self, other: int) -> Self: ...
 
     def __sub__(self, other: object) -> int | Self:
         if isinstance(other, TDMATime):
@@ -260,7 +266,7 @@ class TDMATime:
     def __radd__(self, other: object) -> Self:
         return self.__add__(other)
 
-    def __isub__(self, other: object) -> Self:
+    def __isub__(self, other: object) -> Self:  # type: ignore[misc]
         if not isinstance(other, int):
             return NotImplemented
 
