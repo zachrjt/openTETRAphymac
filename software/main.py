@@ -259,8 +259,19 @@ def test():
     burst_list = tetra_streamer.get_scheduled_bursts(return_all_future_bursts=True, increment_time_on_call=False)
     print()
     for burst in burst_list:
+        print(burst.print_short())
+
+    print()
+    for burst in burst_list:
         print(burst)
 
+    # 1. Finish tests for transmitter verification functions
+    # 2. Add segment detection code and tests
+    # 4. add lookahead calculation snippet and code
+    # 5. add transmitter handling of segment for digital loop: flush removal (subslot bit addition)
+    # 6. add transmitter handling of segment for analog loop: joining (subslot half symbol removal), then offset compen.
+    # 7. Add higher level memory freeze/state recovery code for processes for segment processing
+
 if __name__ == '__main__':
-    main()
+    test()
     

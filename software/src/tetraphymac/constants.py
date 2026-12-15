@@ -27,6 +27,9 @@ class LinkDirection(str, Enum):
     UPLINK = "UL"
     DOWNLINK = "DL"
 
+    def __str__(self) -> str:
+        return self.value
+
 
 class StationType(str, Enum):
     """
@@ -134,6 +137,9 @@ class ControlMode(str, Enum):
     NCM_CTRL_MODE = "NCM"       # Normal Control Mode
     MC_CTRL_MODE = "MC"         # Minimum Control Mode
 
+    def __str__(self) -> str:
+        return self.value
+
 
 # Transmission Modes
 class TransmissionMode(str, Enum):
@@ -144,6 +150,9 @@ class TransmissionMode(str, Enum):
     D_CTT_BS_MODE = "D-CTT"      # Downlink-Carrier Timesharing Transmission (D-CTT)
     D_MCCTT_BS_MODE = "D-MCCTT"  # Downlink-Main Control Channel Timesharing Transmission (D-MCCTT)
     U_MST_BS_MODE = "U-MST"      # Multiple Slot Transmission
+
+    def __str__(self) -> str:
+        return self.value
 
 #############################################
 # TRANSCIEVER CONSTANTS
@@ -186,6 +195,9 @@ class TetraTapGainProcess(str, Enum):
     STATIC_PROCESS = "STATIC"  # Static process only has doppler shift, constant envelope
     RICE_PROCESS = "RICE"      # Rice process is equal combination of LOS static and class(rayleigh) processes
     CLASS_PROCESS = "CLASS"    # Class process is Rayleigh fading process
+
+    def __str__(self) -> str:
+        return self.value
 
 
 class TetraPropagationModels(str, Enum):
@@ -266,6 +278,9 @@ class StreamPosition(str, Enum):
     START_BURST = "START"
     MIDDLE_BURST = "MIDDLE"
     END_BURST = "END"
+
+    def __str__(self) -> str:
+        return self.value
 
 
 TETRA_RAMP_BOOLS_FROM_STREAM_POSITION = {StreamPosition.ISOLATED_BURST: (True, True),

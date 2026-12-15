@@ -26,11 +26,8 @@ from numpy.typing import NDArray
 
 from scipy.signal import bessel, sosfilt
 
-from .physical_channels import TDMATime
 from .transciever_devices import RealisticTETRADAC, RealisticTETRAQuadratureMixer
-from .simulation_streaming import BurstBlock, InsufficentBurstBlocksProvidedForStreamingError, \
-     NoBurstBlocksApplicableInListToTransmit, \
-     UntransmittedBurstBlocksFollowedByTransmittedBurstBlocks, BurstBlockMetadata, \
+from .simulation_streaming import BurstBlock, BurstBlockMetadata, \
      identify_null_burst_block_list_periods, validate_burst_block_list_continuity, \
      validate_burst_block_list_ordering, insert_null_bursts_into_burst_block_list
 
@@ -298,18 +295,19 @@ class RFTransmitter(ABC):
                     if index + 1 >= len(scheduled_burst_blocks_tx):
                         # 1b_1. No subsequent burst block was passed therefore there is insufficent blocks provided to
                         # allow for continuous burst block streaming
-                        raise InsufficentBurstBlocksProvidedForStreamingError("No subsequent block was passed")
+                        raise ValueError("Insufficent Burst Blocks Provided For Streaming Error" +
+                                         " No subsequent block was passed")
                 break
 
         # 2. Check to confirm that we were able to find a `BurstBlock` within the list in the first place to transmit
         # regardless of `tx_mode`
         if target_block_burst_index_start == -1:
-            raise NoBurstBlocksApplicableInListToTransmit("Couldn't find a `BurstBlock` within list to transmit")
+            raise ValueError("Couldn't find a `BurstBlock` within list to transmit")
 
         # 3. Check to confirm that any subsequent `BurstBlock` within the list has NOT been transmitted,
         # this assumes that the list has been ordered already
         if any(block.has_samples for block in scheduled_burst_blocks_tx[target_block_burst_index_start:]):
-            raise UntransmittedBurstBlocksFollowedByTransmittedBurstBlocks()
+            raise ValueError("Untransmitted Burst Blocks Followed By TransmittedBurstBlocks")
 
         # 4. If we are in `tx_mode` : 'ALL', we need to find the index of the last burst to transmit and do some checks
         if tx_mode == 'ALL':
@@ -338,13 +336,41 @@ class RFTransmitter(ABC):
                                                                            target_block_burst_index_end+2])
         return (target_block_burst_index_start, target_block_burst_index_end)
 
+    @staticmethod
+    def _validate_previous_burst_continuity(previous_tx_burst: BurstBlockMetadata | None,
+                                            first_tx_burst: BurstBlock) -> bool:
+        prepend_flush_flag = False
+        if previous_tx_burst is None:
+            if first_tx_burst.stream_position in (StreamPosition.MIDDLE_BURST, StreamPosition.END_BURST):
+                raise ValueError  # Expected previous tx burst for continuity with current tx burst
+            else:
+                prepend_flush_flag = True
+        else:
+            time_gap = first_tx_burst.start_time - previous_tx_burst.end_time
+            if previous_tx_burst.stream_position in (StreamPosition.MIDDLE_BURST, StreamPosition.START_BURST):
+                if first_tx_burst.stream_position in (StreamPosition.MIDDLE_BURST, StreamPosition.END_BURST):
+                    if time_gap != 0:
+                        raise ValueError  # Expected no time gap between continuous transmission `BurstBlock`'s
+                else:
+                    if 0 <= time_gap < TIMESLOT_SUBSLOT_LENGTH:
+                        raise ValueError  # Expected a time gap of atleast 1 timeslots between discontinuous tx bursts
+                    else:
+                        prepend_flush_flag = True
+            else:
+                if first_tx_burst.stream_position in (StreamPosition.MIDDLE_BURST, StreamPosition.END_BURST):
+                    raise ValueError  # Expected preceeding tx `BurstBlock` to be up type START or MIDDLE
+                else:
+                    prepend_flush_flag = True
+
+        return prepend_flush_flag
+
     def transmit_burst(self, scheduled_burst_blocks_tx: list[BurstBlock],
                        tx_mode: Literal['ONE_BURST'] | Literal['ALL'],
                        tx_lookahead_samples: int | float | None = None,
                        debug_return_stage: Literal['modulator'] | Literal['dsp'] | Literal['dac']
                        | Literal['baseband'] | Literal['mixer'] = 'mixer',
                        repeatable: bool = True
-                       ) -> None:
+                       ) -> list[BurstBlock]:
         """
         Performs the process of converting burst modulation bits into transmitted data, including baseband processing,
         DAC conversion, and analog reconstruction
@@ -404,38 +430,17 @@ class RFTransmitter(ABC):
         if self.previous_tx_burst is not None:
             # Check for backwards tx w.r.t. to `previous_tx_burst`
             if first_tx_burst.start_time < self.previous_tx_burst.start_time:
-                raise ValueError  # Backwards transmission not supported
+                raise ValueError("Backwards transmission not supported")
 
             # Check for full-timeslot tx burst overlap w.r.t. `previous_tx_burst`
             if self.previous_tx_burst.start_time < first_tx_burst.start_time < self.previous_tx_burst.end_time:
-                raise ValueError  # Partial overlap with previous transmission, not supported
+                raise ValueError("Partial overlap with previous transmission, not supported")
 
         # 3b. Check the regular burst block continuity with preceeding burst, and identify if we need to prepend a flush
         # The time-rule is we cannot instantly ramp down from a continuous middle-type burst despite it technically
         # being possible in code, it would not be feasible/tolerable in RF hw (spectral splatter), hence there must be
         # atleast 1 timeslot between discontinuous tx's, whose preceeding tx was cutoff.
-        prepend_flush_flag = False
-        if self.previous_tx_burst is None:
-            if first_tx_burst.stream_position in (StreamPosition.MIDDLE_BURST, StreamPosition.END_BURST):
-                raise ValueError  # Expected previous tx burst for continuity with current tx burst
-            else:
-                prepend_flush_flag = True
-        else:
-            time_gap = first_tx_burst.start_time - self.previous_tx_burst.end_time
-            if self.previous_tx_burst.stream_position in (StreamPosition.MIDDLE_BURST, StreamPosition.START_BURST):
-                if first_tx_burst.stream_position in (StreamPosition.MIDDLE_BURST, StreamPosition.END_BURST):
-                    if time_gap != 0:
-                        raise ValueError  # Expected no time gap between continuous transmission `BurstBlock`'s
-                else:
-                    if 0 <= time_gap < TIMESLOT_SUBSLOT_LENGTH:
-                        raise ValueError  # Expected a time gap of atleast 1 timeslots between discontinuous tx bursts
-                    else:
-                        prepend_flush_flag = True
-            else:
-                if first_tx_burst.stream_position in (StreamPosition.MIDDLE_BURST, StreamPosition.END_BURST):
-                    raise ValueError  # Expected preceeding tx `BurstBlock` to be up type START or MIDDLE
-                else:
-                    prepend_flush_flag = True
+        prepend_flush_flag = self._validate_previous_burst_continuity(self.previous_tx_burst, first_tx_burst)
 
         # 4. Identify any null periods in the `scheduled_burst_blocks` and insert them
         previous_end_time = None
@@ -449,23 +454,23 @@ class RFTransmitter(ABC):
         tx_burst_blocks = insert_null_bursts_into_burst_block_list(tx_burst_blocks, null_burst_periods)
 
         # 5. Identify continuous / isolated tx segments within `scheduled_burst_blocks`
-        analog_segment_index = start_index_inclusive
-        digital_segment_index = start_index_inclusive
+        # analog_segment_index = start_index_inclusive
+        # digital_segment_index = start_index_inclusive
 
-        analog_tx_segments: list[tuple[int, int]] = []
-        digital_tx_segment: list[tuple[int, int]] = []
+        # analog_tx_segments: list[tuple[int, int]] = []
+        # digital_tx_segment: list[tuple[int, int]] = []
 
-        previous_burst_type: StreamPosition | None = None
-        previous_burst_end_time: TDMATime | None = None
+        # previous_burst_type: StreamPosition | None = None
+        # previous_burst_end_time: TDMATime | None = None
 
-        for index, burst in enumerate(scheduled_burst_blocks_tx[start_index_inclusive:end_index_inclusive+1],
-                                      start=start_index_inclusive):
-            pass
+        # for index, burst in enumerate(scheduled_burst_blocks_tx[start_index_inclusive:end_index_inclusive+1],
+        #                               start=start_index_inclusive):
+        #     pass
 
         # 6. Determine Lookahead handling and flushing requirements
         # End-of-list Lookahead handling can broken down in to 2 scenarios
 
-        return None
+        return tx_burst_blocks
 
 
 ###################################################################################################

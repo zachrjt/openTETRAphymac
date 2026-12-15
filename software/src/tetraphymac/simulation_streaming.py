@@ -46,22 +46,6 @@ class ScheduledBurstCollisionError(Exception):
     """Raised when an attempt to schedule a burst happens that collides with already scheduled burst(s)"""
 
 
-class InsufficentBurstBlocksProvidedForStreamingError(Exception):
-    """Raised when a continuous burst is passed but no subsequent burst is passed with it to provide lookahead
-    for streaming purposes"""
-
-
-class NoBurstBlocksApplicableInListToTransmit(Exception):
-    """Raised when an `RFtransmitter` object is called to transmit bursts from a list of `BurstBlocks` but none of the
-    list `BurstBlock`'s have empty data structures, i.e. can be transmitted, or for other reasons"""
-
-
-class UntransmittedBurstBlocksFollowedByTransmittedBurstBlocks(Exception):
-    """Raised when an `RFtransmitter` object is called to transmit bursts from a list of `BurstBlocks`, but within the
-    list untransmitted blocks are followed, when ordered, by blocks that have already been transmitted.
-    """
-
-
 class InvalidBurstBlockContinuityError(Exception):
     """Raised within a passed list `BurstBlock`'s to an `RFtransmitter` object, either 1. Discontinuity in terms of
     `StreamPosition` i.e. `MIDDLE_BURST` followed by `START_BURST`, or 2. Temporal discontinuity in the timing of passed
@@ -327,6 +311,23 @@ class BurstBlock():
             r_str += "(Null Burst),"
         r_str += f" Start Time: {self.burst.start_time} -- End Time: {self.burst.end_time}"
         r_str = textwrap.fill(r_str, width=100)
+        return r_str
+
+    def print_short(self) -> str:
+        r_str = f"{self.burst.link_direction} {self.burst.__class__.__name__}: {self.stream_position} "
+        if self.null_burst:
+            r_str += "NULL "
+        else:
+            r_str += f"({self.logical_channels[0]}"
+            for i in range(1, len(self.logical_channels)):
+                r_str += f",{self.logical_channels[i]}"
+            r_str += ") "
+        if self.subslot_burst:
+            r_str += f"SUBSLOT-{self.start_time.subslot} "
+        else:
+            r_str += "FULLSLOT"
+        if self.has_samples:
+            r_str += " (TX'd)"
         return r_str
 
     def get_metadata(self) -> "BurstBlockMetadata":
