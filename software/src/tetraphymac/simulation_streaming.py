@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from typing import Self
 
 from numpy.typing import NDArray
-from numpy import uint8, complex128, complex64, zeros
+from numpy import uint8, complex128, complex64, zeros, int64, float64
 
 from .physical_channels import Burst, PhysicalChannel, TDMATime, RFCarrier, NormalUplinkBurst, \
                                NormalContDownlinkBurst, SyncContDownlinkBurst, SyncDiscontDownlinkBurst, \
@@ -137,10 +137,13 @@ class BurstBlock():
 
     modulation_bits: NDArray[uint8] = field(compare=False)
     modulation_symbols: NDArray[complex64] | None = field(compare=False)
-    samples: NDArray[complex128] | None = field(compare=False)
+    samples: tuple[NDArray[int64], NDArray[int64]] | tuple[NDArray[float64], NDArray[float64]] | \
+        NDArray[complex128] | None
     samples_rate: int
 
-    lookahead_samples: NDArray[complex128] | None = field(compare=False)
+    lookahead_modulation_symbols: NDArray[complex64] | None = field(compare=False)
+    lookahead_samples: tuple[NDArray[int64], NDArray[int64]] | tuple[NDArray[float64], NDArray[float64]] | \
+        NDArray[complex128] | None
 
     def __init__(self, burst: Burst, logical_channels: tuple[LogicalChannelVD, ...] | None,
                  burst_indices: tuple[int, ...] | None, stream_position: StreamPosition,
@@ -195,6 +198,7 @@ class BurstBlock():
             self.samples = None
             self.samples_rate = 0
 
+            self.lookahead_modulation_symbols = None
             self.lookahead_samples = None
         elif null_burst:
             # Null burst initialization section:
@@ -218,6 +222,7 @@ class BurstBlock():
             self.samples = None
             self.samples_rate = 0
 
+            self.lookahead_modulation_symbols = None
             self.lookahead_samples = None
 
         else:
@@ -233,9 +238,9 @@ class BurstBlock():
     @property
     def has_lookahead(self):
         """
-        True if `lookahead_samples` of this BurstBlock instance is populated, False otherwise
+        True if `lookahead_modulation_symbols` of this BurstBlock instance is populated, False otherwise
         """
-        return self.lookahead_samples is not None
+        return self.lookahead_modulation_symbols is not None
 
     @property
     def has_symbols(self):
@@ -944,7 +949,8 @@ class BurstStreamBuilder():
 ###################################################################################################
 
 def identify_null_burst_block_list_periods(burst_blocks: list[BurstBlock],
-                                           start_time: TDMATime | None = None) -> list[tuple[TDMATime, TDMATime, int]]:
+                                           previous_burst_end_time: TDMATime | None = None) \
+                                           -> list[tuple[TDMATime, TDMATime, int]]:
     """
     Function designed to iterate over a list of ordered scheduled `BurstBlock`'s to find time/sub-slots when there is no
     active burst occuring. Returns these periods in the form of a list of tuples of (start_time, end_time, index).
@@ -954,7 +960,7 @@ def identify_null_burst_block_list_periods(burst_blocks: list[BurstBlock],
 
     # General concept is we loop over each `BurstBlock`'s end time and start times to find if there is a gap
     # this will detect both gaps that are subslot in length and full timeslot in length. But we do not fill them
-    previous_end_time = start_time  # passed `start_time` typically comes from the callers last tx block stored end time
+    previous_end_time = previous_burst_end_time  # passed `start_time` typically from callers prev. block end time
     for index, block in enumerate(burst_blocks):
         if previous_end_time is not None:
             if block.start_time > previous_end_time:
@@ -1129,3 +1135,114 @@ def find_subslot_pairs_in_burst_block_list(burst_blocks: list[BurstBlock],
     return subslot_pairs
 
 ###################################################################################################
+
+
+def find_analog_digital_processing_segments_in_burst_list(burst_blocks: list[BurstBlock],
+                                                          digital_prepend_flush_flag: bool,
+                                                          analog_prepend_flush_flag: bool,
+                                                          lookahead_burst: BurstBlock | None = None,
+                                                          ):
+    """
+    Method iterates over a list of ordered burst blocks to segment sections of processing into digital and analog
+    segments. Segments are define as sections where we process, either digitally or analog, together, and are preceeded
+    or followed by digital/analog flushes, each depedenting on their content or the passed flags and lookahead burst
+    data.
+    """
+    digital_append_flush_flag = False
+    analog_append_flush_flag = False
+    last_tx_block = burst_blocks[-1]
+
+    # Note, based on the null function implementations, we should never have a null burst as the last burst
+    if last_tx_block.stream_position in (StreamPosition.END_BURST, StreamPosition.ISOLATED_BURST):
+        if lookahead_burst is None:
+            # lookahead does not exist or subsequent burst has a time gap i.e. non-contiguous
+            digital_append_flush_flag = True
+            analog_append_flush_flag = True
+        else:
+            # Time contiguous lookahead burst, but not continuous burst in nature i.e. middle-end etc
+            digital_append_flush_flag = True
+            analog_append_flush_flag = False
+    else:
+        if lookahead_burst is not None:
+            # Continuous burst in terms of `StreamPosition`, and time contiguous as lookahead exists
+            digital_append_flush_flag = False
+            analog_append_flush_flag = False
+        else:
+            raise ValueError("Continuous burst type does not have lookahead, unreachable state reached")
+
+    digital_tx_segments: list[tuple[int, int, bool, bool]] = []
+    analog_tx_segments: list[tuple[int, int, bool, bool]] = []
+    null_tx_segments: list[tuple[int, int]] = []
+
+    analog_segment_indices: list[tuple[int, int]] = []
+
+    segment_start_index = 0
+    previous_null_flag = burst_blocks[0].null_burst
+
+    # 1. First id. the null and analog segmetns, they are related since nulls define analog seg. seperation
+    for index, burst in enumerate(burst_blocks):
+
+        if burst.null_burst != previous_null_flag:
+            if previous_null_flag:
+                null_tx_segments.append((segment_start_index, index-1))
+            else:
+                analog_segment_indices.append((segment_start_index, index-1))
+
+            segment_start_index = index
+            previous_null_flag = burst.null_burst
+
+    # Last block is guarrented to be non-null, thus we need to append it seperately
+    analog_segment_indices.append((segment_start_index, len(burst_blocks)-1))
+
+    # 2. Now id. digital segmetns within each analog segment
+
+    for analog_segment in analog_segment_indices:
+        analog_start_index, analog_end_index = analog_segment
+
+        digital_start_index = analog_start_index
+
+        # iterate from the 2nd block of the analog seg. to the last block of it
+        for index in range(analog_start_index+1, analog_end_index+1):
+
+            if burst_blocks[index].stream_position in (StreamPosition.START_BURST, StreamPosition.ISOLATED_BURST):
+                # A Start or isolated block indicates a new digital segment
+                # Append the digital segment with its flush flags
+                if digital_start_index == 0:
+                    prepend_digital_flag = digital_prepend_flush_flag
+                else:
+                    prepend_digital_flag = True
+
+                digital_tx_segments.append((digital_start_index, index-1,
+                                            prepend_digital_flag, True))
+
+                digital_start_index = index
+
+        # Close final digital segment within the analog segment,
+        # note this is not necessarily the last digital segment in digital but that of the analog segment evaluated
+        if digital_start_index == 0:
+            prepend_digital_flag = digital_prepend_flush_flag
+        else:
+            prepend_digital_flag = True
+
+        if analog_end_index == len(burst_blocks)-1:
+            append_digital_flag = digital_append_flush_flag
+        else:
+            append_digital_flag = True
+        digital_tx_segments.append((digital_start_index, analog_end_index,
+                                    prepend_digital_flag, append_digital_flag))
+
+        # Append the analog segment with its flush flags
+        if analog_start_index == 0:
+            prepend_analog_flag = analog_prepend_flush_flag
+        else:
+            prepend_analog_flag = True
+
+        if analog_end_index == len(burst_blocks)-1:
+            append_analog_flag = analog_append_flush_flag
+        else:
+            append_analog_flag = True
+
+        analog_tx_segments.append((analog_start_index, analog_end_index,
+                                  prepend_analog_flag, append_analog_flag))
+
+    return digital_tx_segments, analog_tx_segments

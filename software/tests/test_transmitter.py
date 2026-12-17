@@ -133,6 +133,45 @@ def build_ul_test_burst_block_list(stream_pos_list: list[StreamPositionLiteral],
 
     return burst_list
 
+
+def build_ul_burst_block_list_with_nulls_inserted(stream_pos_list: list[StreamPositionLiteral],
+                                                  null_pos_list: list[tuple[int, int]] | None = None,
+                                                  already_tx_list: list[int] | None = None,
+                                                  start_time: TDMATime | None = None,
+                                                  first_burst_is_previous: bool = False,
+                                                  last_burst_is_lookahead: bool = False) -> list[BurstBlock]:
+    if start_time is None:
+        start_time = TDMATime()
+
+    burst_list = build_ul_test_burst_block_list(stream_pos_list, null_pos_list, already_tx_list, start_time)
+
+    if first_burst_is_previous:
+        previous_burst = burst_list[0]
+        prev_end_time = burst_list[0].end_time
+    else:
+        previous_burst = None
+        prev_end_time = start_time
+
+    if last_burst_is_lookahead:
+        lookahead_burst = burst_list[-1]
+    else:
+        lookahead_burst = None
+
+    effective_burst_list = burst_list[0 if previous_burst is None else 1:
+                                      len(burst_list) if lookahead_burst is None else len(burst_list)-1]
+
+    if lookahead_burst is not None:
+        # Basically if there is a timegap between the lookahead found, we dont have analog lookahead
+        if lookahead_burst.start_time != effective_burst_list[-1].end_time:
+            lookahead_burst = None
+
+    null_periods = tetraStream.identify_null_burst_block_list_periods(effective_burst_list, prev_end_time)
+
+    effective_burst_list = tetraStream.insert_null_bursts_into_burst_block_list(effective_burst_list,
+                                                                                null_periods)
+
+    return effective_burst_list, previous_burst, lookahead_burst
+
 if __name__ == '__main__':
     # Continuous fullslot transmission
     burst_list = build_ul_test_burst_block_list(["START", "MIDDLE", "MIDDLE", "END"])
@@ -182,30 +221,30 @@ def test_validate_burst_block_list_ordering():
 def test_validate_previous_burst_continuity():
     validate = tetraTx.RFTransmitter._validate_previous_burst_continuity
 
-    # 1. No previous tx, START burst - flush True
+    # 1. No previous tx, START burst - flush True, analog flush true
     burst_list = build_ul_test_burst_block_list(["START"])
-    assert validate(None, burst_list[0]) is True
+    assert validate(None, burst_list[0]) == (True, True)
 
-    # 2. No previous transmission, ISOLATED burst - flush True
+    # 2. No previous transmission, ISOLATED burst - digital flush True, analog flush true
     burst_list = build_ul_test_burst_block_list(["ISOLATED"])
-    assert validate(None, burst_list[0]) is True
+    assert validate(None, burst_list[0]) == (True, True)
 
-    # 3. No previous transmission, MIDDLE burst - flush True
+    # 3. No previous transmission, MIDDLE burst - digital flush True, analog flush true
     burst_list = build_ul_test_burst_block_list(["MIDDLE"])
     with pytest.raises(ValueError):
         validate(None, burst_list[0])
 
-    # 4. Valid Previous START -> MIDDLE continuation - flush False
+    # 4. Valid Previous START -> MIDDLE continuation - digital flush False, analog false
     burst_list = build_ul_test_burst_block_list(["START", "MIDDLE"])
-    assert validate(burst_list[0].get_metadata(), burst_list[1]) is False
+    assert validate(burst_list[0].get_metadata(), burst_list[1]) == (False, False)
 
-    # 5. Valid preivious MIDDLE -> END continuation - flush False
+    # 5. Valid preivious MIDDLE -> END continuation - digital flush False, analog false
     burst_list = build_ul_test_burst_block_list(["MIDDLE", "END"])
-    assert validate(burst_list[0].get_metadata(), burst_list[1]) is False
+    assert validate(burst_list[0].get_metadata(), burst_list[1]) == (False, False)
 
-    # 6. Valid previous END -> ISOLATED transmission - flush True
+    # 6. Valid previous END -> ISOLATED transmission - digital flush True, analog false
     burst_list = build_ul_test_burst_block_list(["END", "ISOLATED"])
-    assert validate(burst_list[0].get_metadata(), burst_list[1]) is True
+    assert validate(burst_list[0].get_metadata(), burst_list[1]) == (True, False)
 
     # 7. Invalid ISOLATED -> MIDDLE continuation - error burst discont.
     burst_list = build_ul_test_burst_block_list(["ISOLATED", "MIDDLE"])
@@ -229,15 +268,15 @@ def test_validate_previous_burst_continuity():
     with pytest.raises(ValueError):
         validate(burst_list[0].get_metadata(), burst_list[1])
 
-    # 11. Interrupted continuous transmission with sufficient gap - Flush true
+    # 11. Interrupted continuous transmission with sufficient gap - digital Flush true, analog flush true
     burst_list = build_ul_test_burst_block_list(
         ["MIDDLE", "START"], null_pos_list=[(1, 2)])
-    assert validate(burst_list[0].get_metadata(), burst_list[1]) is True
+    assert validate(burst_list[0].get_metadata(), burst_list[1]) == (True, True)
 
-    # 12. Valid same-start retransmission with independent modulation - flush true
+    # 12. Valid same-start retransmission with independent modulation - digital flush true, analog flush True, retrans.
     previous_burst = build_ul_test_burst_block_list(["MIDDLE"])[0]
     current_burst = build_ul_test_burst_block_list(["START"])[0]
-    assert validate(previous_burst.get_metadata(), current_burst) is True
+    assert validate(previous_burst.get_metadata(), current_burst) == (True, True)
 
     # 13. Invalid same-start retransmission requiring continuity - edge case error
     previous_burst = build_ul_test_burst_block_list(["MIDDLE"])[0]
@@ -389,7 +428,7 @@ def test_identify_null_burst_block_list_periods():
         ["ISOLATED", "ISOLATED", "SSN1", "SSN2"],
         null_pos_list=[(0, 2), (1, 4), (3, 2)])
 
-    assert identify_nulls(burst_list, start_time=TDMATime()) == [
+    assert identify_nulls(burst_list, previous_burst_end_time=TDMATime()) == [
         (TDMATime(absolute_counter=0),
          TDMATime(absolute_counter=2), 0),
 
@@ -449,7 +488,7 @@ def test_insert_null_bursts_into_burst_block_list():
 
     result = insert_nulls(
         burst_list,
-        identify_nulls(burst_list, start_time=TDMATime())
+        identify_nulls(burst_list, previous_burst_end_time=TDMATime())
     )
 
     assert [b.null_burst for b in result] == [
@@ -477,3 +516,80 @@ def test_insert_null_bursts_into_burst_block_list():
             assert burst.burst.rf_carrier is burst_list[0].burst.rf_carrier
             assert burst.burst.link_direction == burst_list[0].burst.link_direction
             assert not burst.has_samples
+
+
+def test_find_analog_digital_processing_segments_in_burst_list():
+    get_segments = tetraStream.find_analog_digital_processing_segments_in_burst_list
+    
+    # 1. Test that single block and single block with lookahead works correctly
+    # 1.a Isolated single block
+    bursts = build_ul_test_burst_block_list(["ISOLATED"])
+    results = get_segments(bursts[:], True, False, None)
+    assert results[0] == [(0,0, True, True)]
+    assert results[1] == [(0,0, False, True)]
+
+    # 1.b Isolated block with lookahead
+    bursts = build_ul_test_burst_block_list(["ISOLATED", "ISOLATED"])
+    results = get_segments(bursts[:1], True, False, bursts[1])
+    assert results[0] == [(0,0, True, True)]
+    assert results[1] == [(0,0, False, False)]
+
+    # 1.c Continuous block with lookahead
+    bursts = build_ul_test_burst_block_list(["MIDDLE", "MIDDLE"])
+    results = get_segments(bursts[:1], False, False, bursts[1])
+    assert results[0] == [(0,0, False, False)]
+    assert results[1] == [(0,0, False, False)]
+
+    # 1.c Continuous block with lookahead that is isolated
+    bursts = build_ul_test_burst_block_list(["END", "START"])
+    results = get_segments(bursts[:1], False, False, bursts[1])
+    assert results[0] == [(0,0, False, True)]
+    assert results[1] == [(0,0, False, False)]
+
+    # 2. Test prepend null detection works
+    bursts, _, lookahead = build_ul_burst_block_list_with_nulls_inserted(["ISOLATED"], null_pos_list=[(0, 2)])
+    results = get_segments(bursts, False, False, lookahead)
+    assert results[0] == [(1, 1, True, True)]
+    assert results[1] == [(1, 1, True, True)]
+
+    # 3. Test prepend flag sets correctly
+    bursts, _, lookahead = build_ul_burst_block_list_with_nulls_inserted(["MIDDLE", "END", "ISOLATED", "ISOLATED"],
+                                                                        null_pos_list=[(3, 2)])
+    results = get_segments(bursts, False, False, lookahead)
+    assert results[0] == [(0, 1, False, True), (2, 2, True, True), (4, 4, True, True)]
+    assert results[1] == [(0, 2, False, True), (4, 4, True, True)]
+
+    # 4. Test postpend flag detection works correctly
+    # 4.a Continuous terminal segment with continuous lookahead
+    bursts, _, lookahead = build_ul_burst_block_list_with_nulls_inserted(["ISOLATED", "START", "MIDDLE", "END"],
+                                                                         null_pos_list=[(1, 2)],
+                                                                         last_burst_is_lookahead=True)
+    results = get_segments(bursts, False, True, lookahead)
+    assert results[0] == [(0, 0, False, True), (2, 3, True, False)]
+    assert results[1] == [(0, 0, True, True), (2, 3, True, False)]
+
+    # 4.b Terminated digital segment with analog lookahead
+    bursts, _, lookahead = build_ul_burst_block_list_with_nulls_inserted(["ISOLATED", "START", "END", "ISOLATED"],
+                                                                         null_pos_list=[(1, 2)],
+                                                                         last_burst_is_lookahead=True)
+    results = get_segments(bursts, False, True, lookahead)
+    assert results[0] == [(0, 0, False, True), (2, 3, True, True)]
+    assert results[1] == [(0, 0, True, True), (2, 3, True, False)]
+
+    # 5. Test that null subslot and nulls dont affect segment detection
+    # lookahead is none because of temporal gap
+    bursts, _, lookahead = build_ul_burst_block_list_with_nulls_inserted(["ISOLATED", "SSN2", "ISOLATED", "ISOLATED"],
+                                                                         null_pos_list=[(3, 4)])
+    results = get_segments(bursts, False, True, lookahead)
+    assert lookahead is None
+    assert results[0] == [(0, 0, False, True), (2, 2, True, True), (3, 3, True, True), (6, 6, True, True)]
+    assert results[1] == [(0, 0, True, True), (2, 3, True, True), (6, 6, True, True)]
+
+    # 6. Test analog segments that are split into digital segments
+    bursts, _, lookahead = build_ul_burst_block_list_with_nulls_inserted(["START", "MIDDLE", "END", "ISOLATED",
+                                                                          "SSN1", "SSN2", "START", "END"])
+    results = get_segments(bursts, True, False, lookahead)
+    assert results[0] == [(0, 2, True, True), (3, 3, True, True),
+                          (4, 4, True, True), (5, 5, True, True),
+                          (6, 7, True, True)]
+    assert results[1] == [(0, 7, False, True)]

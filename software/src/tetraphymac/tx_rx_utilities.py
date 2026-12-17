@@ -484,7 +484,8 @@ def dsp_fir_i_q_stream_convolve(i_ch: NDArray[int64 | float64], q_ch: NDArray[in
             output_accumulated_result = clip(output_accumulated_result, -(1 << NUMBER_OF_FRACTIONAL_BITS),
                                              (1 << NUMBER_OF_FRACTIONAL_BITS)-1).astype(int64)
         else:
-            output_accumulated_result = burst_segment * gain
+            # It gets upset about type for some reason idk
+            output_accumulated_result = burst_segment * gain  # type: ignore
         # The new state of the FIR is the last n_taps-1 values of what was passed
         new_fir_state = input_data_extended[-(n_taps-1):].copy()
 
@@ -506,6 +507,10 @@ class DSPsymmetricFilterStage:
     data_type: np_dtype[int64 | float64]
     i_ch_mem: NDArray[int64 | float64]
     q_ch_mem: NDArray[int64 | float64]
+
+    i_ch_mem_save: NDArray[int64 | float64]
+    q_ch_mem_save: NDArray[int64 | float64]
+
     history_length: int
     filter_transient_discard: int
 
@@ -528,6 +533,9 @@ class DSPsymmetricFilterStage:
         mem_length = int(ceil((h_coef.size - 1) / self.upsample_factor))
         self.i_ch_mem = zeros(shape=mem_length, dtype=self.data_type)
         self.q_ch_mem = zeros(shape=mem_length, dtype=self.data_type)
+        self.i_ch_mem_save = zeros(shape=mem_length, dtype=self.data_type)
+        self.q_ch_mem_save = zeros(shape=mem_length, dtype=self.data_type)
+
         self.history_length = mem_length
         self.filter_transient_discard = h_coef.size - 1
 
@@ -536,6 +544,14 @@ class DSPsymmetricFilterStage:
     def reset_state(self):
         self.i_ch_mem.fill(0)
         self.q_ch_mem.fill(0)
+
+    def save_state(self):
+        self.i_ch_mem_save = self.i_ch_mem.copy()
+        self.q_ch_mem_save = self.q_ch_mem.copy()
+
+    def restore_state(self):
+        self.i_ch_mem = self.i_ch_mem_save.copy()
+        self.q_ch_mem = self.q_ch_mem_save.copy()
 
     def filter(self, i_ch_input: NDArray[int64 | float64],
                q_ch_input: NDArray[int64 | float64],

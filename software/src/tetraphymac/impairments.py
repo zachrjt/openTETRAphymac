@@ -246,6 +246,7 @@ class ColouredNoiseGenerator:
 
     h: NDArray[complex128]
     hist: NDArray[float64]
+    hist_save: NDArray[float64]
 
     max_block_size: int
     x: NDArray[float64]
@@ -281,6 +282,7 @@ class ColouredNoiseGenerator:
         self.nfft = nfft
         self.h = np_rfft(self.h_coef, n=self.nfft)
         self.hist = zeros(self.h_len - 1, dtype=float64)
+        self.hist_save = zeros(self.h_len - 1, dtype=float64)
 
         self.max_block_size = self.nfft - (self.h_len - 1)
         if self.max_block_size <= 0:
@@ -288,6 +290,12 @@ class ColouredNoiseGenerator:
         self.x = empty(self.nfft, dtype=float64)
         self.x_f = empty((self.nfft // 2) + 1, dtype=complex128)
         self.y = empty(self.nfft, dtype=float64)
+
+    def save_state(self):
+        self.hist_save = self.hist.copy()
+
+    def restore_state(self):
+        self.hist = self.hist_save.copy()
 
     def next(self, n_samp: int) -> NDArray[float64]:
         """
@@ -377,6 +385,16 @@ class PNBandGenerator:
         self.mem_len = int(ceil((self.upsample_fir_h.size-1) / self.factor))
         self.upsample_fir_mem = zeros(self.mem_len, dtype=float64)
 
+        self.upsample_fir_mem_save = zeros(self.mem_len, dtype=float64)
+
+    def save_state(self):
+        self.upsample_fir_mem_save = self.upsample_fir_mem.copy()
+        self.pn_gen.save_state()
+
+    def restore_state(self):
+        self.upsample_fir_mem = self.upsample_fir_mem_save.copy()
+        self.pn_gen.restore_state()
+
     def warmup(self, n_samp: int) -> NDArray[float64]:
         """
         Generate n_samp number of coloured noise samples to warm up the underlying ColouredNoiseGenerator PSD FIR and
@@ -456,10 +474,36 @@ class PhaseNoiseSimulator:
     high_h_coef: NDArray[float64]
     upsample_fir_high_h: NDArray[float64]
 
+    low_band_gen: PNBandGenerator
+    high_band_gen: PNBandGenerator
+
     _low_output_buffer: NDArray[complex128]
     low_buffer_len: int
     _high_output_buffer: NDArray[complex128]
     high_buffer_len: int
+
+    _low_output_buffer_save: NDArray[complex128]
+    low_buffer_len_save: int
+    _high_output_buffer_save: NDArray[complex128]
+    high_buffer_len_save: int
+
+    def save_state(self):
+        self._low_output_buffer_save = self._low_output_buffer.copy()
+        self._high_output_buffer_save = self._high_output_buffer.copy()
+        self.low_buffer_len_save = self.low_buffer_len
+        self.high_buffer_len_save = self.high_buffer_len
+
+        self.low_band_gen.save_state()
+        self.high_band_gen.save_state()
+
+    def restore_state(self):
+        self._low_output_buffer = self._low_output_buffer_save.copy()
+        self._high_output_buffer = self._high_output_buffer_save.copy()
+        self.low_buffer_len = self.low_buffer_len_save
+        self.high_buffer_len = self.high_buffer_len_save
+
+        self.low_band_gen.restore_state()
+        self.high_band_gen.restore_state()
 
     @property
     def maximum_lookahead_length(self) -> int:

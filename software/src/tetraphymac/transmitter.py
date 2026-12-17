@@ -19,7 +19,7 @@ testing.
 from abc import ABC, abstractmethod
 from typing import Literal
 
-from numpy import complex64, float64, zeros, \
+from numpy import complex64, float64, zeros, uint8, \
      int64, concatenate, full, zeros_like, repeat, complex128, pad, sqrt, mean, ceil, empty
 from numpy.random import SeedSequence
 from numpy.typing import NDArray
@@ -29,7 +29,8 @@ from scipy.signal import bessel, sosfilt
 from .transciever_devices import RealisticTETRADAC, RealisticTETRAQuadratureMixer
 from .simulation_streaming import BurstBlock, BurstBlockMetadata, \
      identify_null_burst_block_list_periods, validate_burst_block_list_continuity, \
-     validate_burst_block_list_ordering, insert_null_bursts_into_burst_block_list
+     validate_burst_block_list_ordering, insert_null_bursts_into_burst_block_list, \
+     find_analog_digital_processing_segments_in_burst_list
 
 from .tx_rx_utilities import power_ramping_float, \
     power_ramping_quantized, oversample_data_quantized, oversample_data_float, \
@@ -79,6 +80,10 @@ class RFTransmitter(ABC):
     _dac_rng_seed: SeedSequence
     _mixer_rng_seed: SeedSequence
 
+    # Modulation stage attributes
+    phase_ref: complex64
+    phase_ref_save: complex64
+
     # Baseband processing stage attributes
     rrc_filter_stage: DSPsymmetricFilterStage
     clean_filter_stage: DSPsymmetricFilterStage
@@ -86,7 +91,7 @@ class RFTransmitter(ABC):
     halfband_2_stage: DSPsymmetricFilterStage
     halfband_3_stage: DSPsymmetricFilterStage
 
-    baseband_stage_delay_output_rate: float
+    baseband_stage_delay_output_rate: int
     baseband_stage_output_rate: int
 
     bessel_filter = bessel(9, 100E3, btype='lowpass', analog=False,
@@ -114,6 +119,24 @@ class RFTransmitter(ABC):
     # dataclass for easy frozen accesss, used to confirm continuity
     previous_tx_burst: BurstBlockMetadata | None
 
+    @staticmethod
+    def _modulate_burst_block(burst_block: BurstBlock,
+                              phase_ref: complex64) -> tuple[NDArray[complex64], tuple[int, int]]:
+        if burst_block.modulation_bits.size == 0:
+            raise ValueError("Passed `BurstBlock` has unfilled modulation bits")
+
+        burst_bit_seq = burst_block.modulation_bits
+        burst_ramp_periods = (burst_block.burst.start_ramp_period, burst_block.burst.end_ramp_period)
+
+        # Handle subslot modulation bit padding
+        if burst_block.subslot_burst:
+            burst_bit_seq = concatenate((burst_bit_seq, zeros(1, dtype=uint8)))
+            burst_ramp_periods = (burst_ramp_periods[0], burst_ramp_periods[1]+1)
+
+        mod_symbols = dqpsk_modulator(burst_bit_seq, burst_ramp_periods, phase_ref)
+
+        return mod_symbols, burst_ramp_periods
+
     def __init__(self, seed_seq: SeedSequence | None = None):
 
         if seed_seq is None:
@@ -133,11 +156,17 @@ class RFTransmitter(ABC):
 
         self.previous_tx_burst = None
 
+        self.phase_ref = complex64(1 + 0j)
+        self.phase_ref_save = complex64(1 + 0j)
+
     @abstractmethod
     def _baseband_processing(self, symbol_complex_data: NDArray[complex64],
                              burst_ramp_periods: tuple[int, int],
-                             lookahead_length: int | None = None) -> tuple[NDArray[int64 | float64],
-                                                                           NDArray[int64 | float64]]:
+                             prepend_flush: bool,
+                             append_flush: bool,
+                             lookahead_length: int | None = None,
+                             repeatable: bool = False,
+                             subslot_burst: bool = False) -> tuple[NDArray[int64 | float64], NDArray[int64 | float64]]:
         """
         Base abstract method that converts modulation bits into symbols, performs upsampling, ramping, and filtering,
         """
@@ -338,13 +367,17 @@ class RFTransmitter(ABC):
 
     @staticmethod
     def _validate_previous_burst_continuity(previous_tx_burst: BurstBlockMetadata | None,
-                                            first_tx_burst: BurstBlock) -> bool:
-        prepend_flush_flag = False
+                                            first_tx_burst: BurstBlock) -> tuple[bool, bool]:
+        digital_prepend_flush_flag = False
+        analog_prepend_flush_flag = True
+
+        # `digital_prepend_flush_flag` says, if the preceeding burst is contiguous in time, i.e. no time gap, AND
+        # the burst is continous in type with `first_burst_tx`, i.e. prev: START | first: MIDDLE or END, etc
         if previous_tx_burst is None:
             if first_tx_burst.stream_position in (StreamPosition.MIDDLE_BURST, StreamPosition.END_BURST):
                 raise ValueError  # Expected previous tx burst for continuity with current tx burst
             else:
-                prepend_flush_flag = True
+                digital_prepend_flush_flag = True
         else:
             time_gap = first_tx_burst.start_time - previous_tx_burst.end_time
             if previous_tx_burst.stream_position in (StreamPosition.MIDDLE_BURST, StreamPosition.START_BURST):
@@ -355,14 +388,21 @@ class RFTransmitter(ABC):
                     if 0 <= time_gap < TIMESLOT_SUBSLOT_LENGTH:
                         raise ValueError  # Expected a time gap of atleast 1 timeslots between discontinuous tx bursts
                     else:
-                        prepend_flush_flag = True
+                        digital_prepend_flush_flag = True
             else:
                 if first_tx_burst.stream_position in (StreamPosition.MIDDLE_BURST, StreamPosition.END_BURST):
                     raise ValueError  # Expected preceeding tx `BurstBlock` to be up type START or MIDDLE
                 else:
-                    prepend_flush_flag = True
+                    digital_prepend_flush_flag = True
 
-        return prepend_flush_flag
+        if previous_tx_burst is not None:
+            # Analog flush flag just says did we have a preceeding burst that was contiguous in time, regardless of
+            # burst continuity, i.e. previous burst was SSN2 or isolated burst type or end type, as long as there is
+            # no time gap with the `first_tx_burst`, then no flush is required
+            if (not previous_tx_burst.null_burst and previous_tx_burst.end_time == first_tx_burst.start_time):
+                analog_prepend_flush_flag = False
+
+        return digital_prepend_flush_flag, analog_prepend_flush_flag
 
     def transmit_burst(self, scheduled_burst_blocks_tx: list[BurstBlock],
                        tx_mode: Literal['ONE_BURST'] | Literal['ALL'],
@@ -401,6 +441,9 @@ class RFTransmitter(ABC):
         if tx_lookahead_samples is not None and tx_lookahead_samples < 0:
             raise ValueError("Invalid passed `tx_lookhead_samples` value, cannot be negative")
 
+        if not scheduled_burst_blocks_tx:
+            raise ValueError("Passed 'scheduled_burst_blocks_tx' is empty, unexpected behaviour")
+
         # 1. Calculate and check the number of lookahead samples required at base sample rate
         delay = self.total_delay_at_output_rate
         delay += 0 if tx_lookahead_samples is None else tx_lookahead_samples
@@ -423,7 +466,16 @@ class RFTransmitter(ABC):
         # i.e. middle-end not middle-start sections.
         start_index_inclusive, end_index_inclusive = \
             self._get_target_and_lookahead_list_indices(scheduled_burst_blocks_tx, tx_mode)
-        first_tx_burst = scheduled_burst_blocks_tx[start_index_inclusive]
+
+        tx_burst_blocks = scheduled_burst_blocks_tx[start_index_inclusive:end_index_inclusive+1]
+        first_tx_burst = tx_burst_blocks[0]
+        lookahead_burst: BurstBlock | None = None
+
+        # The following checks enforce that the lookahead burst is time contiguous, active (non-null burst)
+        if end_index_inclusive + 1 < len(scheduled_burst_blocks_tx):
+            if scheduled_burst_blocks_tx[end_index_inclusive+1].start_time == tx_burst_blocks[-1].end_time:
+                if not scheduled_burst_blocks_tx[end_index_inclusive+1].null_burst:
+                    lookahead_burst = scheduled_burst_blocks_tx[end_index_inclusive+1]
 
         # 3. Perform validation of boundaries of transmission section
         # 3a. Check to ensure no overlap or backwards transmission w.r.t. to `previous_tx_burst`
@@ -436,11 +488,12 @@ class RFTransmitter(ABC):
             if self.previous_tx_burst.start_time < first_tx_burst.start_time < self.previous_tx_burst.end_time:
                 raise ValueError("Partial overlap with previous transmission, not supported")
 
-        # 3b. Check the regular burst block continuity with preceeding burst, and identify if we need to prepend a flush
+        # 3b. Check the regular burst block continuity with preceeding burst, and identify digital and analog flushes
         # The time-rule is we cannot instantly ramp down from a continuous middle-type burst despite it technically
         # being possible in code, it would not be feasible/tolerable in RF hw (spectral splatter), hence there must be
         # atleast 1 timeslot between discontinuous tx's, whose preceeding tx was cutoff.
-        prepend_flush_flag = self._validate_previous_burst_continuity(self.previous_tx_burst, first_tx_burst)
+        digital_prepend_flush_flag, analog_prepend_flush_flag = \
+            self._validate_previous_burst_continuity(self.previous_tx_burst, first_tx_burst)
 
         # 4. Identify any null periods in the `scheduled_burst_blocks` and insert them
         previous_end_time = None
@@ -448,27 +501,131 @@ class RFTransmitter(ABC):
             if self.previous_tx_burst.end_time <= first_tx_burst.start_time:
                 previous_end_time = self.previous_tx_burst.end_time
 
-        tx_burst_blocks = scheduled_burst_blocks_tx[start_index_inclusive:end_index_inclusive+1]
-
-        null_burst_periods = identify_null_burst_block_list_periods(tx_burst_blocks, start_time=previous_end_time)
+        null_burst_periods = identify_null_burst_block_list_periods(tx_burst_blocks,
+                                                                    previous_burst_end_time=previous_end_time)
         tx_burst_blocks = insert_null_bursts_into_burst_block_list(tx_burst_blocks, null_burst_periods)
 
         # 5. Identify continuous / isolated tx segments within `scheduled_burst_blocks`
-        # analog_segment_index = start_index_inclusive
-        # digital_segment_index = start_index_inclusive
+        digital_segments, analog_segments = \
+            find_analog_digital_processing_segments_in_burst_list(tx_burst_blocks, digital_prepend_flush_flag,
+                                                                  analog_prepend_flush_flag, lookahead_burst)
 
-        # analog_tx_segments: list[tuple[int, int]] = []
-        # digital_tx_segment: list[tuple[int, int]] = []
+        # 6. Process digital segments
+        for digital_segment in digital_segments:
+            start_index, end_index, prepend_flush, append_flush = digital_segment
 
-        # previous_burst_type: StreamPosition | None = None
-        # previous_burst_end_time: TDMATime | None = None
+            # 6a. Determine initial phase reference
+            if prepend_flush:
+                # Reset the phase since we have digital flush
+                phase_ref = complex64(1 + 0j)
+            else:
+                # Used phase reference state saved because no digital flush
+                phase_ref = self.phase_ref
 
-        # for index, burst in enumerate(scheduled_burst_blocks_tx[start_index_inclusive:end_index_inclusive+1],
-        #                               start=start_index_inclusive):
-        #     pass
+            segment_modulation_symbols: list[NDArray[complex64]] = []
+            burst_ramp_periods = (0, 0)
+            # 6b. Modulate individual bursts within the digital segment
+            for index in range(start_index, end_index+1):
+                # Extract the burst bit sequence and the ramp periods for the specific burst block
+                burst_block = tx_burst_blocks[index]
+                mod_symbols, burst_ramp_periods = self._modulate_burst_block(burst_block, phase_ref)
+                phase_ref = mod_symbols[-1]
 
-        # 6. Determine Lookahead handling and flushing requirements
-        # End-of-list Lookahead handling can broken down in to 2 scenarios
+                # Store modulation symbols and clear previous lookahead
+                burst_block.modulation_symbols = mod_symbols
+                burst_block.lookahead_modulation_symbols = None
+                burst_block.lookahead_samples = None
+
+                segment_modulation_symbols.append(mod_symbols)
+
+            # 6c. Fetch segment ramp periods and committed phase ref
+            # Because we process subslot bursts sometimes, we need to not fetch the ramp period from meta data,
+            # that way in base band processing we account for subslot burst ramping being different
+            segment_ramp_periods = (tx_burst_blocks[start_index].burst.start_ramp_period, burst_ramp_periods[1])
+
+            if append_flush:
+                commited_phase_ref = complex64(1 + 0j)
+            else:
+                commited_phase_ref = phase_ref
+
+            # 6d. Handle continuous modulation lookahead
+            segment_lookahead_length = 0
+            if not append_flush:
+                if lookahead_burst is None:
+                    raise ValueError("Continuous digital segment without lookahead burst, unexpected")
+
+                # Phase ref is always going to be based on the last symbol because this lookahead is continuous
+                lookahead_mod_symbols, _ = self._modulate_burst_block(lookahead_burst, phase_ref)
+
+                # Retain only required modulation lookahead
+                lookahead_mod_symbols = lookahead_mod_symbols[:lookahead_samples_at_base_rate]
+                segment_lookahead_length = lookahead_mod_symbols.size
+
+                # Attach lookahead modulation symbols to last block
+                tx_burst_blocks[end_index].lookahead_modulation_symbols = lookahead_mod_symbols
+
+                segment_modulation_symbols.append(lookahead_mod_symbols)
+
+            segment_symbols = concatenate(segment_modulation_symbols)
+
+            # 6e. Perform digital baseband processing
+            i_ch, q_ch = self._baseband_processing(segment_symbols, segment_ramp_periods,
+                                                   prepend_flush, append_flush, segment_lookahead_length,
+                                                   subslot_burst=tx_burst_blocks[start_index].subslot_burst)
+
+            self.phase_ref = commited_phase_ref
+
+            # 6f. Distrubute the resulting samples amongst the `BurstBlock`'s
+            sample_offset = 0
+
+            for index in range(start_index, end_index+1):
+                burst_block = tx_burst_blocks[index]
+
+                samples_per_burst = (burst_block.duration * TIMESLOT_SYMBOL_LENGTH * TX_BB_SAMPLING_FACTOR) // 2
+
+                sample_end = sample_offset + samples_per_burst
+                if sample_end > i_ch.size or sample_end > q_ch.size:
+                    raise RuntimeError("Insufficient baseband samples for `BurstBlock`")
+
+                burst_block.samples = \
+                    (i_ch[sample_offset:sample_end], q_ch[sample_offset:sample_end])  # type: ignore
+
+                sample_offset = sample_end
+
+            # Store the rest of valid digital lookahead
+            if not append_flush:
+                tx_burst_blocks[end_index].lookahead_samples = \
+                    (i_ch[sample_offset:], q_ch[sample_offset:])  # type: ignore
+
+        # 6g. Handle lookahead when it is not-continuous digitally (but is analog contiuous)
+        if lookahead_burst is not None:
+            if digital_segments[-1][3]:
+                # Modulate bits and get ramp periods (care to handle subslot burst ramps)
+                lookahead_mod_symbols, lookahead_ramp_periods = self._modulate_burst_block(lookahead_burst,
+                                                                                           complex64(1 + 0j))
+                # Store required modulation lookahead
+                tx_burst_blocks[-1].lookahead_modulation_symbols = \
+                    lookahead_mod_symbols[:lookahead_samples_at_base_rate]
+
+                # Process independent lookahead without modifying FIR state
+                i_ch, q_ch = self._baseband_processing(lookahead_mod_symbols, lookahead_ramp_periods,
+                                                       prepend_flush=True, append_flush=True, repeatable=True,
+                                                       subslot_burst=lookahead_burst.subslot_burst)
+
+                # Determine physical duration of lookahead burst
+                lookahead_burst_length = (lookahead_burst.duration * TIMESLOT_SYMBOL_LENGTH
+                                          * TX_BB_SAMPLING_FACTOR) // 2
+
+                # Determine remaining lookahead after digital delay compensation
+                digital_lookahead_length = lookahead_samples_at_base_rate * TX_BB_SAMPLING_FACTOR \
+                    - self.baseband_stage_delay_output_rate
+
+                if digital_lookahead_length > lookahead_burst_length:
+                    raise ValueError("Required digital lookahead exceeds physical duration of lookahead burst")
+
+                # Store delay-compensated digital lookahead
+                tx_burst_blocks[-1].lookahead_samples = \
+                    (i_ch[:digital_lookahead_length], q_ch[:digital_lookahead_length])  # type: ignore
 
         return tx_burst_blocks
 
@@ -503,7 +660,7 @@ class RealTransmitter(RFTransmitter):
         delay += self.halfband_1_stage.group_delay_input * 8
         delay += self.halfband_2_stage.group_delay_input * 4
         delay += self.halfband_3_stage.group_delay_input * 2
-        self.baseband_stage_delay_output_rate = delay
+        self.baseband_stage_delay_output_rate = int(ceil(delay))
         self.baseband_stage_output_rate = TX_BB_SAMPLING_FACTOR * TETRA_SYMBOL_RATE
 
         # DAC conversion variables
@@ -536,7 +693,11 @@ class RealTransmitter(RFTransmitter):
 
     def _baseband_processing(self, symbol_complex_data: NDArray[complex64],
                              burst_ramp_periods: tuple[int, int],
-                             lookahead_length: int | None = None) -> tuple[NDArray[int64], NDArray[int64]]:
+                             prepend_flush: bool,
+                             append_flush: bool,
+                             lookahead_length: int | None = None,
+                             repeatable: bool = False,
+                             subslot_burst: bool = False) -> tuple[NDArray[int64], NDArray[int64]]:
         """
         Docstring for _baseband_processing
 
@@ -548,12 +709,23 @@ class RealTransmitter(RFTransmitter):
         :return: Description
         :rtype: tuple[NDArray[int64], NDArray[int64]]
         """
+        lookahead_length = 0 if lookahead_length is None else lookahead_length
+
+        if lookahead_length < 0 or lookahead_length >= symbol_complex_data.size:
+            raise ValueError("Invalid lookahead length")
+
+        if append_flush and lookahead_length != 0:
+            raise ValueError("Cannot append flush when actual lookahead is provided")
+
+        if not prepend_flush or not append_flush or lookahead_length:
+            raise ValueError("Subslot bursts must be digitally isolated," +
+                             " expected prepend and append flushes to be true but found False")
+
         # 1. Determine if prepending and/or postpending zeros to flush is required
         start_offset = 0
         end_offset = 0
-        # 1a. continuous with previous burst consideration:
-        if burst_ramp_periods[0] != 0:
-            # Since we ramp up, we are not continuous with previous data, and must flush the FIRs with prepended zeros
+        # 1a. Prepend flush:
+        if prepend_flush:
             insulated_input_data = concatenate((full(shape=BASE_SAMPLE_RATE_ZERO_FIR_FLUSH_COUNT,
                                                fill_value=complex64(1 + 0j), dtype=complex64),
                                                symbol_complex_data))
@@ -562,71 +734,59 @@ class RealTransmitter(RFTransmitter):
         else:
             insulated_input_data = symbol_complex_data.copy()
 
-        # 1b. continuous with subsequent burst consideration:
-        if burst_ramp_periods[1] != 0:
-            # Since we ramp down at the end, we are not continuous afterwards and
-            # should flush data with postpended zeros
+        # 1b. Append Flush
+        if append_flush:
             insulated_input_data = concatenate((insulated_input_data, full(shape=BASE_SAMPLE_RATE_ZERO_FIR_FLUSH_COUNT,
                                                fill_value=symbol_complex_data[-1], dtype=complex64)))
             end_offset = BASE_SAMPLE_RATE_ZERO_FIR_FLUSH_COUNT
 
-        mag = sqrt(insulated_input_data.real[(start_offset): -(end_offset)].astype(float64)**2
-                   + insulated_input_data.imag[(start_offset): -(end_offset)].astype(float64)**2)
-
-        max_real = max(insulated_input_data.real[(start_offset): -(end_offset)])
-        max_imag = max(insulated_input_data.imag[(start_offset): -(end_offset)])
-        max_res = float(max(max_imag, max_real))
-        mean_real = mean(insulated_input_data.real[(start_offset): -(end_offset)].astype(float64))
-        mean_imag = mean(insulated_input_data.imag[(start_offset): -(end_offset)].astype(float64))
-        print("\nPre Quantization - symbol mapper "
-              "peak Mag. FS: ", mag.max(), "rms Mag. FS: ", sqrt(mean(mag**2)),
-              f"mean real FS: {mean_real}, mean imag. FS: {mean_imag}"
-              f"max component value FS: {max_res}")
-
         base_symbols = oversample_data_quantized(insulated_input_data, 1)
+
+        valid_length = (insulated_input_data.size - lookahead_length - end_offset)
+
+        avail_lookahead = (insulated_input_data.size - valid_length) * TX_BB_SAMPLING_FACTOR
+
+        if avail_lookahead < self.baseband_stage_delay_output_rate:
+            raise ValueError("Insufficient lookahead for group delay compensation")
 
         # 3. Perform RRC filtering
         i_ch, q_ch, valid_length = self.rrc_filter_stage.filter(base_symbols[0], base_symbols[1],
-                                                                base_symbols.shape[1], 2)
+                                                                valid_length, 2, repeatable)
         # 4. Perform cleanup LPF'ing
-        i_ch, q_ch, valid_length = self.clean_filter_stage.filter(i_ch, q_ch, valid_length, 0)
+        i_ch, q_ch, valid_length = self.clean_filter_stage.filter(i_ch, q_ch, valid_length, 0, repeatable)
         # 5. Perform x2 upsampling with zero insertions and filter - Part 1
-        i_ch, q_ch, valid_length = self.halfband_1_stage.filter(i_ch, q_ch, valid_length, 1)
+        i_ch, q_ch, valid_length = self.halfband_1_stage.filter(i_ch, q_ch, valid_length, 1, repeatable)
         # 6. Perform x2 upsampling with zero insertions and filter - Part 2
-        i_ch, q_ch, valid_length = self.halfband_2_stage.filter(i_ch, q_ch, valid_length, 1)
+        i_ch, q_ch, valid_length = self.halfband_2_stage.filter(i_ch, q_ch, valid_length, 1, repeatable)
         # 7. Perform x2 upsampling with zero insertions and filter - Part 3
-        i_ch, q_ch, valid_length = self.halfband_3_stage.filter(i_ch, q_ch, valid_length, 1)
-
-        i_ch = i_ch[:valid_length]
-        q_ch = q_ch[:valid_length]
+        i_ch, q_ch, valid_length = self.halfband_3_stage.filter(i_ch, q_ch, valid_length, 1, repeatable)
 
         # 8. Extract useful part of burst
-        full_pad_length = int(BASE_SAMPLE_RATE_ZERO_FIR_FLUSH_COUNT*TX_BB_SAMPLING_FACTOR)
-        pre_trim = full_pad_length + self.baseband_stage_delay_output_rate if burst_ramp_periods[0] != 0 else 0
-        post_trim = full_pad_length - self.baseband_stage_delay_output_rate if burst_ramp_periods[1] != 0 else 0
-        if post_trim:
-            i_ch = i_ch[pre_trim:-post_trim].copy()
-            q_ch = q_ch[pre_trim:-post_trim].copy()
+        usable_output_length = insulated_input_data.size * TX_BB_SAMPLING_FACTOR
+        prepend_length = start_offset * TX_BB_SAMPLING_FACTOR
+        pre_trim = prepend_length + self.baseband_stage_delay_output_rate
+
+        valid_output_end = valid_length + self.baseband_stage_delay_output_rate
+
+        if append_flush:
+            # discard all remaining append flushing
+            output_end = valid_output_end
         else:
-            i_ch = i_ch[pre_trim:].copy()
-            q_ch = q_ch[pre_trim:].copy()
+            # retain remaining lookahead samples
+            output_end = usable_output_length
+
+        i_ch = i_ch[pre_trim:output_end].copy()
+        q_ch = q_ch[pre_trim:output_end].copy()
 
         # 9. Perform ramping on signal
         i_ramped_symbols, q_ramped_symbols = power_ramping_quantized(i_ch.astype(int64), q_ch.astype(int64),
                                                                      burst_ramp_periods)
-        start_offset *= 64
-        end_offset *= 64
-        mag = sqrt(i_ramped_symbols[start_offset: -end_offset].astype(float64)**2
-                   + q_ramped_symbols[start_offset: -end_offset].astype(float64)**2)
-        max_real = max(i_ramped_symbols[(start_offset): -(end_offset)])
-        max_imag = max(q_ramped_symbols[(start_offset): -(end_offset)])
-        max_res = float(max(max_imag, max_real)) / (1 << 17)
-        mean_real = mean(i_ramped_symbols[(start_offset): -(end_offset)].astype(float64))
-        mean_imag = mean(q_ramped_symbols[(start_offset): -(end_offset)].astype(float64))
-        print("Output Data "
-              "peak Mag. FS: ", mag.max()/(1 << 17), "rms Mag. FS: ", sqrt(mean(mag**2))/(1 << 17),
-              f" mean real FS: {mean_real/(1 << 17)}, mean imag. FS: {mean_imag/(1 << 17)}"
-              f" max component value FS: {max_res}")
+
+        # 10. Remove artificial half-symbol padding for subslot bursts
+        if subslot_burst:
+            i_ramped_symbols = i_ramped_symbols[:-HALF_BASEBAND_SAMPLING_FACTOR]
+            q_ramped_symbols = q_ramped_symbols[:-HALF_BASEBAND_SAMPLING_FACTOR]
+
         return i_ramped_symbols, q_ramped_symbols
 
     def _dac_conversion(self, i_ch: NDArray[int64 | float64], q_ch: NDArray[int64 | float64],
@@ -725,7 +885,11 @@ class IdealTransmitter(RFTransmitter):
 
     def _baseband_processing(self, symbol_complex_data: NDArray[complex64],
                              burst_ramp_periods: tuple[int, int],
-                             lookahead_length: int | None = None) -> tuple[NDArray[float64], NDArray[float64]]:
+                             prepend_flush: bool,
+                             append_flush: bool,
+                             lookahead_length: int | None = None,
+                             repeatable: bool = False,
+                             subslot_burst: bool = False) -> tuple[NDArray[float64], NDArray[float64]]:
         """
         Converts modulation bits into symbols, performs upsampling, ramping, and filtering using ideal float data
         """
