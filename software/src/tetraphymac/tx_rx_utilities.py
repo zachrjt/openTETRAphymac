@@ -537,7 +537,7 @@ class DSPsymmetricFilterStage:
         self.q_ch_mem_save = zeros(shape=mem_length, dtype=self.data_type)
 
         self.history_length = mem_length
-        self.filter_transient_discard = h_coef.size - 1
+        self.filter_transient_discard = self.history_length * self.upsample_factor
 
         self.h_coef = h_coef
 

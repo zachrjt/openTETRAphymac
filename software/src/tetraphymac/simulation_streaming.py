@@ -18,7 +18,8 @@ from numpy import uint8, complex128, complex64, zeros, int64, float64
 
 from .physical_channels import Burst, PhysicalChannel, TDMATime, RFCarrier, NormalUplinkBurst, \
                                NormalContDownlinkBurst, SyncContDownlinkBurst, SyncDiscontDownlinkBurst, \
-                               NormalDiscontDownlinkBurst, SimulationNonActiveTxSubslotBurst, SimulationNonActiveTxBurst
+                               NormalDiscontDownlinkBurst, SimulationNonActiveTxSubslotBurst, \
+                               SimulationNonActiveTxBurst
 from .logical_channels import LogicalChannelVD
 from .constants import StreamPosition, PhysicalChannelType, OPENTETRAPHYMAC_DEFAULT_DL_FREQUENCY, \
                        OPENTETRAPHYMAC_DEFAULT_UL_FREQUENCY, TIMESLOT_SUBSLOT_LENGTH, BurstContinuity, \

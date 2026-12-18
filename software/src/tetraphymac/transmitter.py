@@ -20,7 +20,7 @@ from abc import ABC, abstractmethod
 from typing import Literal
 
 from numpy import complex64, float64, zeros, uint8, \
-     int64, concatenate, full, zeros_like, repeat, complex128, pad, sqrt, mean, ceil, empty
+     int64, concatenate, full, zeros_like, repeat, complex128, pad, ceil, empty
 from numpy.random import SeedSequence
 from numpy.typing import NDArray
 
@@ -699,15 +699,7 @@ class RealTransmitter(RFTransmitter):
                              repeatable: bool = False,
                              subslot_burst: bool = False) -> tuple[NDArray[int64], NDArray[int64]]:
         """
-        Docstring for _baseband_processing
-
-        :param self: Description
-        :param symbol_complex_data: Description
-        :type symbol_complex_data: NDArray[complex64]
-        :param burst_ramp_periods: Description
-        :type burst_ramp_periods: tuple[int, int]
-        :return: Description
-        :rtype: tuple[NDArray[int64], NDArray[int64]]
+        Converts modulation bits into symbols, performs upsampling, ramping, and filtering using real Q1.17 data
         """
         lookahead_length = 0 if lookahead_length is None else lookahead_length
 
@@ -740,10 +732,10 @@ class RealTransmitter(RFTransmitter):
                                                fill_value=symbol_complex_data[-1], dtype=complex64)))
             end_offset = BASE_SAMPLE_RATE_ZERO_FIR_FLUSH_COUNT
 
+        # 2. Upsample by x8 with zero insertions, and quantize data to Q1.17 fixed format stored in int64
         base_symbols = oversample_data_quantized(insulated_input_data, 1)
 
         valid_length = (insulated_input_data.size - lookahead_length - end_offset)
-
         avail_lookahead = (insulated_input_data.size - valid_length) * TX_BB_SAMPLING_FACTOR
 
         if avail_lookahead < self.baseband_stage_delay_output_rate:
@@ -893,15 +885,23 @@ class IdealTransmitter(RFTransmitter):
         """
         Converts modulation bits into symbols, performs upsampling, ramping, and filtering using ideal float data
         """
-        # 1. Determine if prepending and/or postpending zeros to flush is required
+        lookahead_length = 0 if lookahead_length is None else lookahead_length
 
-        # 1a. continuous with previous burst consideration:
+        if lookahead_length < 0 or lookahead_length >= symbol_complex_data.size:
+            raise ValueError("Invalid lookahead length")
+
+        if append_flush and lookahead_length != 0:
+            raise ValueError("Cannot append flush when actual lookahead is provided")
+
+        if not prepend_flush or not append_flush or lookahead_length:
+            raise ValueError("Subslot bursts must be digitally isolated," +
+                             " expected prepend and append flushes to be true but found False")
+
         # 1. Determine if prepending and/or postpending zeros to flush is required
         start_offset = 0
         end_offset = 0
-        # 1a. continuous with previous burst consideration:
-        if burst_ramp_periods[0] != 0:
-            # Since we ramp up, we are not continuous with previous data, and must flush the FIRs with prepended zeros
+        # 1a. Prepend flush
+        if prepend_flush:
             insulated_input_data = concatenate((full(shape=BASE_SAMPLE_RATE_ZERO_FIR_FLUSH_COUNT,
                                                fill_value=complex64(1 + 0j), dtype=complex64),
                                                symbol_complex_data))
@@ -910,53 +910,58 @@ class IdealTransmitter(RFTransmitter):
         else:
             insulated_input_data = symbol_complex_data.copy()
 
-        # 1b. continuous with subsequent burst consideration:
-        if burst_ramp_periods[1] != 0:
-            # Since we ramp down at the end, we are not continuous afterwards and
-            # should flush data with postpended zeros
+        # 1b. Append flush
+        if append_flush:
             insulated_input_data = concatenate((insulated_input_data, full(shape=BASE_SAMPLE_RATE_ZERO_FIR_FLUSH_COUNT,
                                                fill_value=complex64(1 + 0j), dtype=complex64)))
             end_offset = BASE_SAMPLE_RATE_ZERO_FIR_FLUSH_COUNT
 
-        mag = sqrt(insulated_input_data.real[(start_offset):-(end_offset)].astype(float64)**2
-                   + insulated_input_data.imag[(start_offset):-(end_offset)].astype(float64)**2)
-
-        print("\nPre x8 upsampling - symbol mapper ", "peakFS: ", mag.max()/(1), "rmsFS: ", sqrt(mean(mag**2))/(1))
-
-        # 2. Upsample by x8 with zero insertions, and quantize data to Q1.17 fixed format stored in float64
+        # 2. Upsample by x8 with zero insertions format stored in float64
         base_symbols = oversample_data_float(insulated_input_data, 1)
+
+        valid_length = (insulated_input_data.size - lookahead_length - end_offset)
+        avail_lookahead = (insulated_input_data.size - valid_length) * TX_BB_SAMPLING_FACTOR
+
+        if avail_lookahead < self.baseband_stage_delay_output_rate:
+            raise ValueError("Insufficient lookahead for group delay compensation")
 
         # 3. Perform RRC filtering
         i_ch, q_ch, valid_length = self.rrc_filter_stage.filter(base_symbols[0], base_symbols[1],
-                                                                base_symbols.shape[1], 2)
+                                                                valid_length, 2, repeatable)
         # 4. Perform cleanup LPF'ing
-        i_ch, q_ch, valid_length = self.clean_filter_stage.filter(i_ch, q_ch, valid_length, 0)
+        i_ch, q_ch, valid_length = self.clean_filter_stage.filter(i_ch, q_ch, valid_length, 0, repeatable)
         # 5. Perform x2 upsampling with zero insertions and filter - Part 1
-        i_ch, q_ch, valid_length = self.halfband_1_stage.filter(i_ch, q_ch, valid_length, 1)
+        i_ch, q_ch, valid_length = self.halfband_1_stage.filter(i_ch, q_ch, valid_length, 1, repeatable)
         # 6. Perform x2 upsampling with zero insertions and filter - Part 2
-        i_ch, q_ch, valid_length = self.halfband_2_stage.filter(i_ch, q_ch, valid_length, 1)
+        i_ch, q_ch, valid_length = self.halfband_2_stage.filter(i_ch, q_ch, valid_length, 1, repeatable)
         # 7. Perform x2 upsampling with zero insertions and filter - Part 3
-        i_ch, q_ch, valid_length = self.halfband_3_stage.filter(i_ch, q_ch, valid_length, 1)
-
-        i_ch = i_ch[:valid_length]
-        q_ch = q_ch[:valid_length]
+        i_ch, q_ch, valid_length = self.halfband_3_stage.filter(i_ch, q_ch, valid_length, 1, repeatable)
 
         # 8. Extract useful part of burst
-        full_pad_length = int(BASE_SAMPLE_RATE_ZERO_FIR_FLUSH_COUNT*TX_BB_SAMPLING_FACTOR)
-        pre_trim = full_pad_length + self.baseband_stage_delay_output_rate if burst_ramp_periods[0] != 0 else 0
-        post_trim = full_pad_length - self.baseband_stage_delay_output_rate if burst_ramp_periods[1] != 0 else 0
-        if post_trim:
-            i_ch = i_ch[pre_trim:-post_trim].copy()
-            q_ch = q_ch[pre_trim:-post_trim].copy()
+        usable_output_length = insulated_input_data.size * TX_BB_SAMPLING_FACTOR
+        prepend_length = start_offset * TX_BB_SAMPLING_FACTOR
+        pre_trim = prepend_length + self.baseband_stage_delay_output_rate
+
+        valid_output_end = valid_length + self.baseband_stage_delay_output_rate
+
+        if append_flush:
+            # discard all remaining append flushing
+            output_end = valid_output_end
         else:
-            i_ch = i_ch[pre_trim:].copy()
-            q_ch = q_ch[pre_trim:].copy()
+            # retain remaining lookahead samples
+            output_end = usable_output_length
+
+        i_ch = i_ch[pre_trim:output_end].copy()
+        q_ch = q_ch[pre_trim:output_end].copy()
 
         # 9. Perform ramping on signal
         i_ramped_symbols, q_ramped_symbols = power_ramping_float(i_ch.astype(float64), q_ch.astype(float64),
                                                                  burst_ramp_periods)
-        mag = sqrt(i_ramped_symbols.astype(float64)**2 + q_ramped_symbols.astype(float64)**2)
-        print("Post ramping ", "peakFS: ", mag.max(), "rmsFS: ", sqrt(mean(mag**2)))
+
+        # 10. Remove artificial half-symbol padding for subslot bursts
+        if subslot_burst:
+            i_ramped_symbols = i_ramped_symbols[:-HALF_BASEBAND_SAMPLING_FACTOR]
+            q_ramped_symbols = q_ramped_symbols[:-HALF_BASEBAND_SAMPLING_FACTOR]
 
         return i_ramped_symbols, q_ramped_symbols
 

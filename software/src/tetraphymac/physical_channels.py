@@ -541,6 +541,33 @@ class Burst():
             if not hasattr(type(self), name):
                 raise TypeError(f"{type(self).__name__} missing class constant {name}")
 
+    def __deepcopy__(self, memo: dict) -> Self:  # type: ignore
+        # Recreate the physical channel using the carrier (note carrier holds all important data for phy channel)
+        # since it is not contained within the original burst, but all important data is (rf_carrier, and phy_type)
+        phy_channel = PhysicalChannel(channel_type=self.phy_channel_type, carrier=self.rf_carrier)
+
+        # Simulation null bursts have a dynamic link direction, assigned usally from schedular
+        if isinstance(self, (SimulationNonActiveTxBurst, SimulationNonActiveTxSubslotBurst)):
+            new_burst = type(self)(phy_channel, tetra_time=self.start_time,
+                                   forced=self.forced, link_direction=self.link_direction)
+
+        else:
+            new_burst = type(self)(phy_channel, tetra_time=self.start_time, forced=self.forced)  # type: ignore
+
+        # register the copy with memo dict passed around for deepcopy, this is support to prevent recursive copy issues
+        # see https://zetcode.com/python/dunder-deepcopy/ for more info on memos
+        # need to set it before refering to current object attributes below
+        memo[id(self)] = new_burst
+
+        # Restore runtime burst configuration
+        new_burst.burst_type = self.burst_type
+        new_burst.mixed_burst = self.mixed_burst
+        new_burst.start_ramp_period = self.start_ramp_period
+        new_burst.end_ramp_period = self.end_ramp_period
+
+        return new_burst  # type: ignore
+
+
 ###################################################################################################
 
 
@@ -1392,17 +1419,17 @@ class SimulationNonActiveTxBurst(Burst):
     end_guard_bit_period = 0
     subslot_width = 2
 
-    def __init__(self, phy_channel: PhysicalChannel, tetra_time: TDMATime | None = None, forced: bool = False, *,
-                 link_direction: LinkDirection = LinkDirection.DOWNLINK):
-        self.link_direction = link_direction
-        super().__init__(phy_channel, tetra_time, forced)
-
     ALLOWED_PHY = {PhysicalChannelType.CONTROL_CHANNEL, PhysicalChannelType.TRAFFIC_CHANNEL,
                    PhysicalChannelType.UNASGN_CHANNEL}
     DEFAULT_PHY = PhysicalChannelType.TRAFFIC_CHANNEL
     CONTINUITY_MODE = BurstContinuity.ISOLATED
     CONTINUITY_COMPATIBLE_BURST_TYPES = set()
     CONTINUITY_BURST_TYPE = VDBurstTypes.SIMULATION_NULL_BURST
+
+    def __init__(self, phy_channel: PhysicalChannel, tetra_time: TDMATime | None = None, forced: bool = False, *,
+                 link_direction: LinkDirection = LinkDirection.DOWNLINK):
+        self.link_direction = link_direction
+        super().__init__(phy_channel, tetra_time, forced)
 
     def construct_burst_sequence(self) -> None:
         return None
@@ -1418,17 +1445,17 @@ class SimulationNonActiveTxSubslotBurst(Burst):
     end_guard_bit_period = 0
     subslot_width = 1
 
-    def __init__(self, phy_channel: PhysicalChannel, tetra_time: TDMATime | None = None, forced: bool = False, *,
-                 link_direction: LinkDirection = LinkDirection.UPLINK):
-        self.link_direction = link_direction
-        super().__init__(phy_channel, tetra_time, forced)
-
     ALLOWED_PHY = {PhysicalChannelType.CONTROL_CHANNEL, PhysicalChannelType.TRAFFIC_CHANNEL,
                    PhysicalChannelType.UNASGN_CHANNEL}
     DEFAULT_PHY = PhysicalChannelType.TRAFFIC_CHANNEL
     CONTINUITY_MODE = BurstContinuity.ISOLATED
     CONTINUITY_COMPATIBLE_BURST_TYPES = set()
     CONTINUITY_BURST_TYPE = VDBurstTypes.SIMULATION_NULL_BURST
+
+    def __init__(self, phy_channel: PhysicalChannel, tetra_time: TDMATime | None = None, forced: bool = False, *,
+                 link_direction: LinkDirection = LinkDirection.UPLINK):
+        self.link_direction = link_direction
+        super().__init__(phy_channel, tetra_time, forced)
 
     def construct_burst_sequence(self) -> None:
         return None

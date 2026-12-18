@@ -3,6 +3,9 @@
 # type: ignore
 # ZT - 2026
 import numpy as np
+from numpy.typing import NDArray
+from typing import Literal
+import copy
 import matplotlib.pyplot as plt
 import src.tetraphymac.logical_channels as tetraLch
 import src.tetraphymac.physical_channels as tetraPhy
@@ -11,6 +14,9 @@ import src.tetraphymac.tx_rx_utilities as tetraUtil
 import src.tetraphymac.constants as tetraConstants
 import src.tetraphymac.measurements as tetraMeas
 import src.tetraphymac.simulation_streaming as tetraStream
+
+from src.tetraphymac.simulation_streaming import BurstBlock
+from src.tetraphymac.tx_rx_utilities import NUMBER_OF_FRACTIONAL_BITS
 
 np.random.seed(10)
 
@@ -32,7 +38,7 @@ def channel_power(f, P, fc, B, window, N):
         bp /= np.mean(np.hanning(N))
     return bp
 
-def spectrum_and_acpr(yreal, yideal, Fs, window="ones"):
+def spectrum_and_acpr(yreal, yideal, Fs, window: Literal['ones'] | Literal['hann'] = 'hann'):
     if yideal is not None:
         if window == "ones":
             windowIdeal = np.ones(len(yideal), dtype=np.float64)
@@ -136,40 +142,190 @@ def power_envelope(yreal, yideal, Fs, overlay:bool = False):
         plt.xlabel("Time (s)")
         plt.show()
 
+
+def plot_burst_blocks(burst_blocks_1: list[BurstBlock], burst_blocks_2: list[BurstBlock] | None = None,
+                      envelope_scale: Literal['db'] | Literal['linear'] = Literal['db'],
+                      sample_rate_division: int = 1,
+                      include_lookahead: bool = False,
+                      include_digital: bool = False) -> None:
+    digital_rate = tetraConstants.TETRA_SYMBOL_RATE
+    sample_rate = tetraConstants.TETRA_TX_SIMULATION_SAMPLE_RATE / sample_rate_division
+
+    sample_scale_factor_1 = 1
+    sample_scale_factor_2 = 1
+
+    time_1 = 0.0
+    time_2 = 0.0
+
+    burst_1_x_list: list[NDArray[np.float64]] = []
+    burst_1_y_list: list[NDArray[np.complex128]] = []
+    burst_2_x_list: list[NDArray[np.float64]] = []
+    burst_2_y_list: list[NDArray[np.complex128]] = []
+
+    for burst in burst_blocks_1:
+        burst_duration = burst.duration * tetraConstants.TIMESLOT_SYMBOL_LENGTH / (2 * tetraConstants.TETRA_SYMBOL_RATE)
+
+        if burst.null_burst:
+            # append null to stop lines connected null padded bursts from each other
+            burst_1_x_list.append(np.array([time_1]))
+            burst_1_y_list.append(np.array([np.nan + 1j*np.nan]))
+        else:
+            # Make sure the number of samples lines up with expectations
+            i_1, q_1 = burst.samples
+            expected_samples = round(burst_duration * sample_rate)
+            assert i_1.size == q_1.size == expected_samples
+
+            if burst.samples[0].dtype == np.int64:
+                sample_scale_factor_1 = float((1 << NUMBER_OF_FRACTIONAL_BITS))
+            else:
+                sample_scale_factor_1 = 1.0
+
+            i_1 = i_1.astype(np.float64) / sample_scale_factor_1
+            q_1 = q_1.astype(np.float64) / sample_scale_factor_1
+            y_1 = i_1 + 1j*q_1
+
+            # generate sample timestamps relative to the burst start, and adjust for time offset
+            t_1 = time_1 + np.arange(y_1.size) / sample_rate
+
+            burst_1_x_list.append(t_1)
+            burst_1_y_list.append(y_1)
+
+        time_1 += burst_duration
+
+    if burst_blocks_2 is not None:
+        for burst in burst_blocks_2:
+            burst_duration = (burst.duration * tetraConstants.TIMESLOT_SYMBOL_LENGTH /
+                              (2 * tetraConstants.TETRA_SYMBOL_RATE))
+
+            if burst.null_burst:
+                # append null to stop lines connected null padded bursts from each other
+                burst_2_x_list.append(np.array([time_2]))
+                burst_2_y_list.append(np.array([np.nan + 1j*np.nan]))
+            else:
+                # Make sure the number of samples lines up with expectations
+                i_1, q_1 = burst.samples
+                expected_samples = round(burst_duration * sample_rate)
+                assert i_1.size == q_1.size == expected_samples
+
+                if burst.samples[0].dtype == np.int64:
+                    sample_scale_factor_2 = float((1 << NUMBER_OF_FRACTIONAL_BITS))
+                else:
+                    sample_scale_factor_2 = 1.0
+                i_1 = i_1.astype(np.float64) / sample_scale_factor_2
+                q_1 = q_1.astype(np.float64) / sample_scale_factor_2
+                
+                y_1 = i_1 + 1j*q_1
+
+                # generate sample timestamps relative to the burst start, and adjust for time offset
+                t_1 = time_2 + np.arange(y_1.size) / sample_rate
+
+                burst_2_x_list.append(t_1)
+                burst_2_y_list.append(y_1)
+
+            time_2 += burst_duration
+    
+    ydata_1 = np.concatenate(burst_1_y_list)
+    xdata_1 = np.concatenate(burst_1_x_list)
+
+    if envelope_scale == Literal['db']:
+        ydata_1 = 10*np.log10(np.abs(ydata_1)**2 + 1e-25)
+    else:
+        ydata_1 = np.abs(ydata_1)**2 + 1e-25
+
+    if burst_blocks_2 is not None:
+        ydata_2 = np.concatenate(burst_2_y_list)
+        xdata_2 = np.concatenate(burst_2_x_list)
+
+        if envelope_scale == Literal['db']:
+            ydata_2 = 10*np.log10(np.abs(ydata_2)**2 + 1e-25)
+        else:
+            ydata_2 = np.abs(ydata_2)**2 + 1e-25
+    if include_digital:
+        _, ax = plt.subplots(2,1,sharex=True)
+        ax[0].plot(xdata_1, ydata_1, label="Real")
+        if burst_blocks_2 is not None:
+            ax[0].plot(xdata_2, ydata_2, label="Ideal")
+        ax[0].grid(True)
+        ax[0].legend()
+        if envelope_scale == Literal['db']:
+            ax[0].set_ylabel("dBpower")
+        else:
+            ax[0].set_ylabel("Power")
+        plt.tight_layout()
+        plt.show()
+    else:
+        _, ax = plt.subplots(1,1,sharex=True)
+        ax.plot(xdata_1, ydata_1, label="Real")
+        if burst_blocks_2 is not None:
+            ax.plot(xdata_2, ydata_2, label="Ideal")
+        ax.grid(True)
+        ax.legend()
+        if envelope_scale == Literal['db']:
+            ax.set_ylabel("dBpower")
+        else:
+            ax.set_ylabel("Power")
+        plt.tight_layout()
+        plt.show()
+
+
 def main():
-
-    # Generate burst data
     ss = np.random.SeedSequence(12345)
-    tx_real = tetraTx.RealTransmitter(ss)
-    #tx_real.force_calibration()
-    tetra_streamer = tetraStream.BurstStreamBuilder()
-    pkt_traffic_ch = tetraLch.TCH_4_8(n=1, seed_seq=ss)
+    Fs2 = tetraConstants.TETRA_TX_SIMULATION_SAMPLE_RATE
 
-    tetra_streamer.schedule_bursts(burst_type=tetraPhy.NormalUplinkBurst,
+    # Create and force calibration for real and ideal transmitter objects
+    tx_real = tetraTx.RealTransmitter(ss)
+    tx_real.force_calibration()
+    tx_ideal = tetraTx.IdealTransmitter(ss)
+
+    # Generate logical channels for traffic and control subslot bursts
+    pkt_traffic_ch = tetraLch.TCH_4_8(n=1, seed_seq=ss)
+    pkt_control_ch = tetraLch.SCH_HU(seed_seq=ss)
+
+    # Spin up a  burststreambuilder to help with scheduling and generating `BurstBlocks`
+    tetra_streamer = tetraStream.BurstStreamBuilder()
+    tetra_streamer.schedule_bursts(burst_type=tetraPhy.ControlUplink,
                                     input_logical_ch=([pkt_traffic_ch],),
                                     ms_adj_slot_ramp_bypass=True,
                                     continuous_with_prior_blocks=True,
                                     forced_scheduling=True,
                                     fill_empty_channels=True)
-    
+
+    # Get the scheduled burst and print out the metadata
     burst_list = tetra_streamer.get_scheduled_bursts(return_all_future_bursts=True, increment_time_on_call=False)
     for burst in burst_list:
         print(burst.print_short())
 
-    output_burst = tx_real.transmit_burst(burst_list, 'ALL', None)
-    for burst in output_burst:
+    # Copy the burst for use by the ideal transmitter
+    burst_list_2 = copy.deepcopy(burst_list)
+
+    # Transmit the real and ideal bursts
+    output_burst_ideal = tx_ideal.transmit_burst(burst_list_2, 'ALL', None)
+    output_burst_real = tx_real.transmit_burst(burst_list, 'ALL', None)
+
+    # Print burst meta data to check that it has been transmitted
+    for burst in output_burst_real:
         print(burst.print_short())
 
-    I_real, Q_real = output_burst[0].samples
+    # Prepare data for plotting with older plot method
+    I_real = np.concatenate([burst.samples[0] for burst in output_burst_real])
+    Q_real = np.concatenate([burst.samples[1] for burst in output_burst_real])
     scale = float((1 << 17))
     I_real = I_real.astype(np.float32) / scale
     Q_real = Q_real.astype(np.float32) / scale
     y_real = (I_real) + 1.0j*(Q_real)
+
+    I_ideal = np.concatenate([burst.samples[0] for burst in output_burst_ideal])
+    Q_ideal = np.concatenate([burst.samples[1] for burst in output_burst_ideal])
+    y_ideal = (I_ideal) + 1.0j*(Q_ideal)
     
-    Fs2 = tetraConstants.TETRA_TX_SIMULATION_SAMPLE_RATE
-    
-    # # Envelope comparison
-    power_envelope(y_real, None, Fs2, True)
+    # Do an envelope comparison between real and ideal bursts
+    power_envelope(y_real, y_ideal, Fs2/10, True)
+
+    # Spectrum
+    spectrum_and_acpr(y_real, y_ideal, Fs2/10, 'hann')
+
+    plot_burst_blocks(output_burst_real, output_burst_ideal,
+                      sample_rate_division=10, envelope_scale='linear')
 
 
 
@@ -203,13 +359,9 @@ def test():
     for burst in burst_list:
         print(burst)
 
-    # 1. Finish tests for transmitter verification functions
-    # 2. Add segment detection code and tests
-    # 4. add lookahead calculation snippet and code
-    # 5. add transmitter handling of segment for digital loop: flush removal (subslot bit addition)
     # 6. add transmitter handling of segment for analog loop: joining (subslot half symbol removal), then offset compen.
     # 7. Add higher level memory freeze/state recovery code for processes for segment processing
 
 if __name__ == '__main__':
     main()
-    
+
