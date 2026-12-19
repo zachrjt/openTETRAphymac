@@ -5,6 +5,7 @@ impairments such as phase noise, AWGN, and non-linearities
 
 import bisect
 from typing import Tuple
+from copy import deepcopy
 
 from numpy import abs as np_abs, ceil, complex128, cos, empty, exp, float64, log10, ones_like, pi, sqrt, sum as np_sum
 from numpy import zeros
@@ -274,10 +275,12 @@ class ColouredNoiseGenerator:
         else:
             self.seed_seq = seed_seq
         self.rng_gen = Generator(PCG64(self.seed_seq))
+        self.rng_gen_save = deepcopy(self.rng_gen.bit_generator.state)
+
         if nfft <= self.h_len:
             raise ValueError(f"FFT Length, {nfft}, for Coloured Noise Generation is <= Length of Colour Noise FIR:"
                              f" {self.h_len}, recommend 4x NFFT length compared to FIR tap number for FFT efficency")
-        if nfft % 2 != 0:
+        if nfft <= 0 or (nfft & (nfft - 1)) != 0:
             raise ValueError(f"Coloured Noise Generator n-FFT: {nfft}, is not of 2**N type.")
         self.nfft = nfft
         self.h = np_rfft(self.h_coef, n=self.nfft)
@@ -293,9 +296,11 @@ class ColouredNoiseGenerator:
 
     def save_state(self):
         self.hist_save = self.hist.copy()
+        self.rng_gen_save = deepcopy(self.rng_gen.bit_generator.state)
 
     def restore_state(self):
         self.hist = self.hist_save.copy()
+        self.rng_gen.bit_generator.state = deepcopy(self.rng_gen_save)
 
     def next(self, n_samp: int) -> NDArray[float64]:
         """
@@ -414,7 +419,9 @@ class PNBandGenerator:
         temp[self.mem_len:] = self.pn_gen.next(n_samp)
         self.upsample_fir_mem = temp[-self.mem_len:]
         y = sp_upfirdn(self.upsample_fir_h, temp, up=self.factor)
-        return y[self.upsample_fir_h.size - 1: self.upsample_fir_h.size - 1 + n_samp*self.factor]
+        output_start = self.mem_len * self.factor
+        output_end = output_start + n_samp * self.factor
+        return y[output_start:output_end]
 
     def generate(self, n_samp: int) -> NDArray[float64]:
         """
@@ -436,7 +443,9 @@ class PNBandGenerator:
         pn_samples = sp_upfirdn(self.upsample_fir_h, samples, up=self.factor)
         # It should be noted that this inccurs a delay of (self.upsample_fir_h.size - 1) //2
         # However, because the input signal is stochastic, a delay does not matter for our purposes
-        return pn_samples[self.upsample_fir_h.size - 1: self.upsample_fir_h.size - 1 + n_samp*self.factor]
+        output_start = self.mem_len * self.factor
+        output_end = output_start + n_samp * self.factor
+        return pn_samples[output_start:output_end]
 
 
 class PhaseNoiseSimulator:
@@ -641,22 +650,12 @@ class PhaseNoiseSimulator:
                                              self.upsample_fir_high_h, high_seed)
         self.high_band_gen.warmup(5*self.high_h_coef.size)
 
-    def apply_phase_noise(self, signal_block: NDArray[complex128],
-                          valid_input_length: int | None = None) -> NDArray[complex128]:
+    def _apply_phase_noise(self, signal_block: NDArray[complex128],
+                           valid_input_length: int | None = None) -> NDArray[complex128]:
         """
-        Generate n_samp number of coloured noise samples by filtering white noise through a FIR PSD mask,
-        `ColouredNoiseGenerator.h_coef`, and upsampling by a factor and then filtering through a
-        interpolation filter, self.upsample_fir_h, to get to sampling rate: `f_sim`
-
-        :param signal_block: Input signal
-        :type signal_block: int
-        :param valid_input_length: The length of valid current BurstBlock samples being handled, indicates the number of
-         lookahead samples as: ``signal_block.size - valid_input_length``, for lookahead samples the internal state is
-         saved in such a way that we can generate continuous data for the next block called with identical values for
-         the lookahead samples as was previously called.
-        :type valid_input_length: int | None, default is None and thus internally set to signal_block.size
-        :return: Returns signal_block * exp(1j * phi(f)), where phi(f) is a coloured noise approximating the target mask
-        :rtype: NDArray[complex128]
+        Function that applies phase noise to a given block of signal, being careful to store state for the last
+        `signal_block.size - valid_input_length` samples such that it can be used for lookahead continuity with
+        subsequent block. Refer to public method version for full documentation.
         """
         # generate phase noise samples from each block, then add them
         n_samples = signal_block.size
@@ -746,5 +745,34 @@ class PhaseNoiseSimulator:
             self.high_buffer_len = high_old_remaining
 
         return (signal_block.reshape(-1) * exp(1j * pn_array)).reshape(signal_block.shape)
+
+    def apply_phase_noise(self, signal_block: NDArray[complex128], valid_input_length: int | None = None,
+                          repeatable: bool = False) -> NDArray[complex128]:
+        """
+        Generate n_samp number of coloured noise samples by filtering white noise through a FIR PSD mask,
+        `ColouredNoiseGenerator.h_coef`, and upsampling by a factor and then filtering through a
+        interpolation filter, self.upsample_fir_h, to get to sampling rate: `f_sim`
+
+        :param signal_block: Input signal
+        :type signal_block: int
+        :param valid_input_length: The length of valid current BurstBlock samples being handled, indicates the number of
+         lookahead samples as: ``signal_block.size - valid_input_length``, for lookahead samples the internal state is
+         saved in such a way that we can generate continuous data for the next block called with identical values for
+         the lookahead samples as was previously called.
+        :type valid_input_length: int | None, default is None and thus internally set to signal_block.size
+        :param repeatable: Wether or not the current call with modify rng and memory states or not
+        :type repeatable: bool, default is False
+        :return: Returns signal_block * exp(1j * phi(f)), where phi(f) is a coloured noise approximating the target mask
+        :rtype: NDArray[complex128]
+        """
+        if repeatable:
+            self.save_state()
+
+        signal_out = self._apply_phase_noise(signal_block, valid_input_length)
+
+        if repeatable:
+            self.restore_state()
+
+        return signal_out
 
 ###################################################################################################

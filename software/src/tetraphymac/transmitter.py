@@ -47,7 +47,7 @@ from .constants import TX_BB_SAMPLING_FACTOR, TRANSMIT_SIMULATION_SAMPLING_FACTO
 from .modulation import dqpsk_modulator
 from .impairments import PhaseNoiseSimulator
 
-VALID_RETURN_STAGE_VALUES = ("modulator", "dsp", "dac", "baseband", "mixer")  # possible output stages
+VALID_RETURN_STAGE_VALUES = ('dsp', 'baseband', 'mixer')  # possible output stages
 HALF_BASEBAND_SAMPLING_FACTOR = TX_BB_SAMPLING_FACTOR // 2   # Half of the culmative baseband sampling factor
 ZOH_DELAY = TRANSMIT_SIMULATION_SAMPLING_FACTOR // 2  # The sample delay arising from using ZOH
 
@@ -407,9 +407,9 @@ class RFTransmitter(ABC):
     def transmit_burst(self, scheduled_burst_blocks_tx: list[BurstBlock],
                        tx_mode: Literal['ONE_BURST'] | Literal['ALL'],
                        tx_lookahead_samples: int | float | None = None,
-                       debug_return_stage: Literal['modulator'] | Literal['dsp'] | Literal['dac']
-                       | Literal['baseband'] | Literal['mixer'] = 'mixer',
-                       repeatable: bool = True
+                       debug_return_stage:  Literal['dsp'] | Literal['baseband']
+                       | Literal['mixer'] = 'mixer',
+                       repeatable: bool = False
                        ) -> list[BurstBlock]:
         """
         Performs the process of converting burst modulation bits into transmitted data, including baseband processing,
@@ -627,6 +627,13 @@ class RFTransmitter(ABC):
                 tx_burst_blocks[-1].lookahead_samples = \
                     (i_ch[:digital_lookahead_length], q_ch[:digital_lookahead_length])  # type: ignore
 
+        # -. Commit previous burst meta_data
+        if not repeatable:
+            self.previous_tx_burst = tx_burst_blocks[-1].get_metadata()
+
+        if debug_return_stage == 'dsp':
+            return tx_burst_blocks
+
         return tx_burst_blocks
 
 
@@ -709,9 +716,10 @@ class RealTransmitter(RFTransmitter):
         if append_flush and lookahead_length != 0:
             raise ValueError("Cannot append flush when actual lookahead is provided")
 
-        if not prepend_flush or not append_flush or lookahead_length:
-            raise ValueError("Subslot bursts must be digitally isolated," +
-                             " expected prepend and append flushes to be true but found False")
+        if subslot_burst:
+            if not prepend_flush or not append_flush or lookahead_length:
+                raise ValueError("Subslot bursts must be digitally isolated," +
+                                 " expected prepend and append flushes to be true but found False")
 
         # 1. Determine if prepending and/or postpending zeros to flush is required
         start_offset = 0
@@ -893,9 +901,10 @@ class IdealTransmitter(RFTransmitter):
         if append_flush and lookahead_length != 0:
             raise ValueError("Cannot append flush when actual lookahead is provided")
 
-        if not prepend_flush or not append_flush or lookahead_length:
-            raise ValueError("Subslot bursts must be digitally isolated," +
-                             " expected prepend and append flushes to be true but found False")
+        if subslot_burst:
+            if not prepend_flush or not append_flush or lookahead_length:
+                raise ValueError("Subslot bursts must be digitally isolated," +
+                                 " expected prepend and append flushes to be true but found False")
 
         # 1. Determine if prepending and/or postpending zeros to flush is required
         start_offset = 0

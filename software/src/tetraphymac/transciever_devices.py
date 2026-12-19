@@ -13,6 +13,7 @@ and that there exists a `.force_calibration()` method that will perform a calibr
 terms as best as possible, the calibration method/implementation does not have to follow the exact end HW
 implementation but should follow closely in method.
 """
+from copy import deepcopy
 from numpy import arange, array as np_array, complex128, cos, exp, float64, int64, mean, pi, polyfit, sin, sqrt, \
                   zeros, empty
 from numpy.random import PCG64, Generator, SeedSequence
@@ -73,6 +74,8 @@ class RealisticTETRADAC:
         else:
             self.i_ch_dac_inl_dnl_noise_buffer_save = None
             self.q_ch_dac_inl_dnl_noise_buffer_save = None
+        self._i_ch_rng_state_save = deepcopy(self._i_ch_generator.bit_generator.state)
+        self._q_ch_rng_state_save = deepcopy(self._q_ch_generator.bit_generator.state)
 
     def restore_state(self):
         if self.i_ch_dac_inl_dnl_noise_buffer_save is not None and self.q_ch_dac_inl_dnl_noise_buffer_save is not None:
@@ -81,6 +84,8 @@ class RealisticTETRADAC:
         else:
             self.i_ch_dac_inl_dnl_noise_buffer = None
             self.q_ch_dac_inl_dnl_noise_buffer = None
+        self._i_ch_generator.bit_generator.state = deepcopy(self._i_ch_rng_state_save)
+        self._q_ch_generator.bit_generator.state = deepcopy(self._q_ch_rng_state_save)
 
     def __init__(self, seed_seq: SeedSequence | None = None,
                  apply_i_q_error: bool = True,
@@ -112,6 +117,8 @@ class RealisticTETRADAC:
 
         self._i_ch_generator = Generator(PCG64(self._i_ch_seed))
         self._q_ch_generator = Generator(PCG64(self._q_ch_seed))
+        self._i_ch_rng_state_save = deepcopy(self._i_ch_generator.bit_generator.state)
+        self._q_ch_rng_state_save = deepcopy(self._q_ch_generator.bit_generator.state)
 
         # Calculate the init once random variables for errors and non-linearities
         self._i_sign_negative = self._i_ch_generator.random() < 0.5
@@ -140,10 +147,10 @@ class RealisticTETRADAC:
         self.i_ch_dac_inl_dnl_noise_buffer_save = None
         self.q_ch_dac_inl_dnl_noise_buffer_save = None
 
-    def dac_conversion(self, i_ch: NDArray[int64],
-                       q_ch: NDArray[int64],
-                       valid_input_length: int | None = None,
-                       correction: bool = True) -> tuple[NDArray[float64], NDArray[float64]]:
+    def _dac_conversion(self, i_ch: NDArray[int64],
+                        q_ch: NDArray[int64],
+                        valid_input_length: int | None = None,
+                        correction: bool = True) -> tuple[NDArray[float64], NDArray[float64]]:
         """
         Converts baseband processed data in Q17 format to DAC codes and then to float values with realistic DAC
         non-linearities
@@ -267,6 +274,22 @@ class RealisticTETRADAC:
 
         return i_float_data, q_float_data
 
+    def dac_conversion(self, i_ch: NDArray[int64], q_ch: NDArray[int64], valid_input_length: int | None = None,
+                       correction: bool = True, repeatable: bool = False) -> tuple[NDArray[float64], NDArray[float64]]:
+        """
+        Converts baseband processed data in Q17 format to DAC codes and then to float values with realistic DAC
+        non-linearities
+        """
+        if repeatable:
+            self.save_state()
+
+        i_float_data, q_float_data = self._dac_conversion(i_ch, q_ch, valid_input_length, correction)
+
+        if repeatable:
+            self.restore_state()
+
+        return i_float_data, q_float_data
+
     def force_calibration(self) -> None:
         # +/- 0.75, +/- 0.5, +/- 0.25, 0 FS for Q17 data to test
         test_points = np_array([-(3 << 15), -(2 << 15), -(1 << 15), 0, (1 << 15), (2 << 15), (3 << 15)], dtype=int64)
@@ -341,6 +364,7 @@ class RealisticTETRAQuadratureMixer:
     apply_cfo_error_state: bool
     carrier_frequency_offset_hz: float
     cfo_phase: float
+    cfo_phase_save: float
 
     # Phase Noise
     apply_phase_noise_state: bool
@@ -349,6 +373,12 @@ class RealisticTETRAQuadratureMixer:
     # Gain and lo
     lo_frequency: float
     signal_gain: float
+
+    def save_state(self):
+        self.cfo_phase_save = self.cfo_phase
+
+    def restore_state(self):
+        self.cfo_phase = self.cfo_phase_save
 
     def __init__(self, f_sim: int, phase_noise_mask: dict[str, tuple[float, float]],
                  gain_db: float,
@@ -376,6 +406,7 @@ class RealisticTETRAQuadratureMixer:
         self._carrier_generator = Generator(PCG64(self._carrier_seed))
         self.carrier_frequency_offset_hz = self._carrier_generator.uniform(-100, 100)
         self.cfo_phase = self._carrier_generator.uniform(-1, 1) * pi
+        self.cfo_phase_save = self.cfo_phase
 
         # Carrier leakage error variable config
         self.apply_carrier_leakage_state = apply_carrier_leakage
