@@ -259,7 +259,13 @@ def rm3014_decoder(input_data: NDArray[uint8]) -> NDArray[uint8]:
     # There are papers on majority logic algorithm for shortned RM codes for TETRA, but I don't have access
     # and because of the nature of the usage of the RM(30,14) on access channels without any additional
     # convolutional encoding and only being 14 bits, it's more sure-fire to just use hard table decoding
-    # instead of attempting syndrome decoding of some sort, tba perhaps
+    # instead of attempting syndrome decoding of some sort, tbc perhaps
+
+    # Coming back to this later, the shortned form (30, 14) is shortened from the mother code of R(32, 16)
+    # notated as RM(r, m), with block length n = 2^m = 32 (m=5), order is d = 2^(m-r)
+    # with length of n = 2^5 = 32 bits, and message dimension of k = (1 + 5) + n pick k of (5 2) = 16 bits
+    # Minimum hamming distance is therefore 2^(5-2) = 8 bits
+    # Error detection capability is then floor((d_min - 1) / 2) = 3 bits
 
     # 1. Convert input_data bit array into a 30 bit binary int value
     # convert to uint32

@@ -5,6 +5,7 @@ impairments such as phase noise, AWGN, and non-linearities
 
 import bisect
 from typing import Tuple
+from copy import deepcopy
 
 from numpy import abs as np_abs, ceil, complex128, cos, empty, exp, float64, log10, ones_like, pi, sqrt, sum as np_sum
 from numpy import zeros
@@ -18,6 +19,12 @@ from scipy.signal.windows import blackmanharris
 from .constants import TETRA_SYMBOL_RATE, TIMESLOT_BIT_LENGTH
 
 PN_SIMULATION_CROSS_OVER_POINTS = (2.0E3, 8.0E3)  # The filter cross over points for the low and high band FIR's
+# The upsampling factor from the low-band phase noise simulation to `TETRA_TX_SIMULATION_SAMPLE_RATE`
+PN_SIMULATION_LOW_UPSAMPLE_FACTOR = 150
+PN_SIMULATION_LOW_NUM_POINTS = 2**14  # Number of points used to generate filter for low spectral band mask FIR
+# The upsampling factor from the high-band phase noise simulation to `TETRA_TX_SIMULATION_SAMPLE_RATE`
+PN_SIMULATION_HIGH_UPSAMPLE_FACTOR = 4
+PN_SIMULATION_HIGH_NUM_POINTS = 2**12  # Number of points used to generate filter for low spectral band mask FIR
 
 ###################################################################################################
 
@@ -82,10 +89,12 @@ def loglog_interpolate(f_mask: list[float64] | NDArray[float64], dbc_mask: list[
 
 
 def gen_phase_noise_mask_fir(mask: dict[str, Tuple[float, float]], f_s: float,
-                             low_factor: int = 150, high_factor: int = 4,
-                             low_n_h: int = 8192, high_n_h: int = 2048):
+                             low_factor: int = PN_SIMULATION_LOW_UPSAMPLE_FACTOR,
+                             high_factor: int = PN_SIMULATION_HIGH_UPSAMPLE_FACTOR,
+                             low_n_h: int = PN_SIMULATION_LOW_NUM_POINTS,
+                             high_n_h: int = PN_SIMULATION_HIGH_NUM_POINTS):
     """
-    Generates two FIR filter coefficent arrays, informally: low and high, that each approxmate the spectral shape of the
+    Generates two FIR filter coefficent arrays, informally: low and high, that each approxmate the spectral shape: mask,
     passed in the low [0, 8000] and high [2000, 1E6] regions of the passed phase noise mask.
 
     The FIR filters are designed to work at their respective sampling rates: f_high = f_s // high_factor and
@@ -108,9 +117,9 @@ def gen_phase_noise_mask_fir(mask: dict[str, Tuple[float, float]], f_s: float,
     :param f_s: Phase Noise simulation frequency in Hz or samples/sec
     for the evaluation points in f_points
     :type f_s: float
-    :param low_factor: The decimation factor of the low band fir section compared to f_s, factor of f_s and 116,320
+    :param low_factor: The decimation factor of the low band fir section compared to f_s, factor of f_s and 116,3200
     :type low_factor: int
-    :param high_factor: The decimation factor of the high band fir section compared to f_s, factor of f_s and 116,320
+    :param high_factor: The decimation factor of the high band fir section compared to f_s, factor of f_s and 116,3200
     :type high_factor: int
     :param low_n_h: The number of taps in the low band FIR, must be 2**N value.
     :type low_n_h: int
@@ -238,6 +247,7 @@ class ColouredNoiseGenerator:
 
     h: NDArray[complex128]
     hist: NDArray[float64]
+    hist_save: NDArray[float64]
 
     max_block_size: int
     x: NDArray[float64]
@@ -252,8 +262,8 @@ class ColouredNoiseGenerator:
         :param self: ColouredNoiseGenerator instance
         :param h_coef: FIR tap coefficents used for generating coloured noise
         :type h_coef: NDArray[float64]
-        :param nfft: FIR tap coefficents used for generating coloured noise
-        :type nfft: int, must be a value of 2**N
+        :param nfft: Number of points in FFT used to calculate convolution of white noise with FIR filter (done via FFT)
+        :type nfft: int, must be a value of 2^N
         :param seed_seq: numpy.random SeedSequence instant for traceable randomness, or None. Used to generate noise
          from Generator(PCG646()) objects for phase noise generation
         :type seed_seq: SeedSequence | None, default None generates a SeedSequence internally
@@ -265,14 +275,17 @@ class ColouredNoiseGenerator:
         else:
             self.seed_seq = seed_seq
         self.rng_gen = Generator(PCG64(self.seed_seq))
+        self.rng_gen_save = deepcopy(self.rng_gen.bit_generator.state)
+
         if nfft <= self.h_len:
             raise ValueError(f"FFT Length, {nfft}, for Coloured Noise Generation is <= Length of Colour Noise FIR:"
                              f" {self.h_len}, recommend 4x NFFT length compared to FIR tap number for FFT efficency")
-        if nfft % 2 != 0:
+        if nfft <= 0 or (nfft & (nfft - 1)) != 0:
             raise ValueError(f"Coloured Noise Generator n-FFT: {nfft}, is not of 2**N type.")
         self.nfft = nfft
         self.h = np_rfft(self.h_coef, n=self.nfft)
         self.hist = zeros(self.h_len - 1, dtype=float64)
+        self.hist_save = zeros(self.h_len - 1, dtype=float64)
 
         self.max_block_size = self.nfft - (self.h_len - 1)
         if self.max_block_size <= 0:
@@ -280,6 +293,14 @@ class ColouredNoiseGenerator:
         self.x = empty(self.nfft, dtype=float64)
         self.x_f = empty((self.nfft // 2) + 1, dtype=complex128)
         self.y = empty(self.nfft, dtype=float64)
+
+    def save_state(self):
+        self.hist_save = self.hist.copy()
+        self.rng_gen_save = deepcopy(self.rng_gen.bit_generator.state)
+
+    def restore_state(self):
+        self.hist = self.hist_save.copy()
+        self.rng_gen.bit_generator.state = deepcopy(self.rng_gen_save)
 
     def next(self, n_samp: int) -> NDArray[float64]:
         """
@@ -369,6 +390,16 @@ class PNBandGenerator:
         self.mem_len = int(ceil((self.upsample_fir_h.size-1) / self.factor))
         self.upsample_fir_mem = zeros(self.mem_len, dtype=float64)
 
+        self.upsample_fir_mem_save = zeros(self.mem_len, dtype=float64)
+
+    def save_state(self):
+        self.upsample_fir_mem_save = self.upsample_fir_mem.copy()
+        self.pn_gen.save_state()
+
+    def restore_state(self):
+        self.upsample_fir_mem = self.upsample_fir_mem_save.copy()
+        self.pn_gen.restore_state()
+
     def warmup(self, n_samp: int) -> NDArray[float64]:
         """
         Generate n_samp number of coloured noise samples to warm up the underlying ColouredNoiseGenerator PSD FIR and
@@ -388,7 +419,9 @@ class PNBandGenerator:
         temp[self.mem_len:] = self.pn_gen.next(n_samp)
         self.upsample_fir_mem = temp[-self.mem_len:]
         y = sp_upfirdn(self.upsample_fir_h, temp, up=self.factor)
-        return y[self.upsample_fir_h.size - 1: self.upsample_fir_h.size - 1 + n_samp*self.factor]
+        output_start = self.mem_len * self.factor
+        output_end = output_start + n_samp * self.factor
+        return y[output_start:output_end]
 
     def generate(self, n_samp: int) -> NDArray[float64]:
         """
@@ -410,7 +443,9 @@ class PNBandGenerator:
         pn_samples = sp_upfirdn(self.upsample_fir_h, samples, up=self.factor)
         # It should be noted that this inccurs a delay of (self.upsample_fir_h.size - 1) //2
         # However, because the input signal is stochastic, a delay does not matter for our purposes
-        return pn_samples[self.upsample_fir_h.size - 1: self.upsample_fir_h.size - 1 + n_samp*self.factor]
+        output_start = self.mem_len * self.factor
+        output_end = output_start + n_samp * self.factor
+        return pn_samples[output_start:output_end]
 
 
 class PhaseNoiseSimulator:
@@ -418,21 +453,22 @@ class PhaseNoiseSimulator:
     PhaseNoiseSimulator, is a generic class used to handle simulation of phase noise that meets/follows a passed SSB
     PSD mask in units of dBc/Hz. Used for simulating the cumulative phase noise caused by tx or rx hardware sections.
 
-    It offers highly efficent, in both memory and time, simulation of a phase noise meeting a target mask by splitting
-    a target mask into two bands based on frequency offset, low and high, and simulating each band a lower rate and then
-    upsampling and adding together to reach the full simulation rate.
+    It offers highly efficent, in both memory and time, simulation of phase noise meeting a target mask by splitting
+    a target mask into two bands based on frequency offset (low and high) and simulating each band at a lower rates
+    and then upsampling and adding together to reach the full simulation rate.
 
-    Note: A result of the technique used is that low and high frequency offsets (below 2000 and above 8000) are
-    indepedent.
+    Note: A side effect of the technique used is that low and high frequency offsets (below 2000 and above 8000) are
+    statistically indepedent, which is not necessarily true for real phase noise processes.
 
-    Caution: Since SSB masks contain large dynamic range (10's of db across decades of frequencies),
+    Caution: Since SSB masks possess large dynamic ranges (10's of db across decades of frequencies),
     PhaseNoiseSimulator works best when passing ssb masks whose points are quasi-decade in frequency, with slopes of
-    1/f^alpha as measured in log(f), such as -40db/decade, -38db/decade, etc. Plateaus may not be able to be modelled at
-    frequencies below 10kHz, and frequencies below 10Hz are not allowed, and frequencies above 1E6 are not recommended.
+    1/(f^alpha) as measured in log(f), such as -40db/decade, -12db/decade, etc. Plateaus may not be able to be modelled
+    at frequencies below 10kHz, and frequencies below 10Hz are not allowed,
+    and frequencies above 1E6 are not recommended.
 
-    Its' primary method is apply_phase_noise(...), which using the parameters set at initialization, will generate and
+    Its' primary method is `.apply_phase_noise()`, which using the parameters set at initialization, will generate and
     apply the resulting phase noise to an passed input signal without using the small angle approxmate, i.e, as
-    x(t) * exp(1j * phi(t)), where phi(t) is the coloured noise random process following the target SSB PSD mask.
+    x_in(t) * exp(1j * phi(t)), where phi(t) is the coloured noise random process following the target SSB PSD mask.
     """
     f_sim: float
     seed_seq: SeedSequence
@@ -447,15 +483,47 @@ class PhaseNoiseSimulator:
     high_h_coef: NDArray[float64]
     upsample_fir_high_h: NDArray[float64]
 
+    low_band_gen: PNBandGenerator
+    high_band_gen: PNBandGenerator
+
     _low_output_buffer: NDArray[complex128]
     low_buffer_len: int
     _high_output_buffer: NDArray[complex128]
     high_buffer_len: int
 
+    _low_output_buffer_save: NDArray[complex128]
+    low_buffer_len_save: int
+    _high_output_buffer_save: NDArray[complex128]
+    high_buffer_len_save: int
+
+    def save_state(self):
+        self._low_output_buffer_save = self._low_output_buffer.copy()
+        self._high_output_buffer_save = self._high_output_buffer.copy()
+        self.low_buffer_len_save = self.low_buffer_len
+        self.high_buffer_len_save = self.high_buffer_len
+
+        self.low_band_gen.save_state()
+        self.high_band_gen.save_state()
+
+    def restore_state(self):
+        self._low_output_buffer = self._low_output_buffer_save.copy()
+        self._high_output_buffer = self._high_output_buffer_save.copy()
+        self.low_buffer_len = self.low_buffer_len_save
+        self.high_buffer_len = self.high_buffer_len_save
+
+        self.low_band_gen.restore_state()
+        self.high_band_gen.restore_state()
+
     @property
     def maximum_lookahead_length(self) -> int:
         # The maximum lookahead length support of the phase noise generator is limited by the size of largest buffer
-        return self.low_buffer_len if self.low_buffer_len > self.high_buffer_len else self.high_buffer_len
+        # and the associated factor, refer to the math explanation below for how this maximum lookahead is derrived,
+        # note even if the buffers are the same size, (which they are but arent technically required to be), the
+        # lookahead lenghts are different because of the factors
+        return min(
+            self._low_output_buffer.size - self.low_factor + 1,
+            self._high_output_buffer.size - self.high_factor + 1
+        )
 
     def __init__(self, f_sim: int, ssb_mask: dict[str, Tuple[float, float]], seed_seq: SeedSequence | None = None):
         """
@@ -473,17 +541,85 @@ class PhaseNoiseSimulator:
         :type seed_seq: SeedSequence | None, default None generates a SeedSequence internally
         """
         self.f_sim = float(f_sim)
-        self.low_factor = 150
-        self.high_factor = 4
-        self.low_n_h = 2**14
-        self.high_n_h = 2**12
+        self.low_factor = PN_SIMULATION_LOW_UPSAMPLE_FACTOR
+        self.high_factor = PN_SIMULATION_HIGH_UPSAMPLE_FACTOR
+        self.low_n_h = PN_SIMULATION_LOW_NUM_POINTS
+        self.high_n_h = PN_SIMULATION_HIGH_NUM_POINTS
 
-        # Buffer size has been set to a common factor of 600, minus 1, to make bookkeeping easy while support a decent
-        # number of lookahead samples (~52us), it does not increase processing amount required at all since the samples
-        # are just keep in memory to have a "deterministic" or known in this case, output for future data
-        self._low_output_buffer = empty(shape=(self.low_factor*150)-1, dtype=complex128)
+        # 1. Initialize the output buffers (handle upsampling leftovers and non-destructive lookahead)
+        """
+        Math of buffer size
+        1. For a buffer that doesnt not support lookahead but only fullfills the requirement to support upsampling,
+           say that say high_factor is 4, but I need 9 samples, this can only be generated with 12 samples, and 3
+           leftover (hence need for buffer), I cant throw them away or regen. them on next call because it is random.
+
+                                                G = ceil(N / M) (#1)
+                                                - G: # of generated base rate samples
+                                                - M: interpolation/upsample factor
+                                                - N: Number of requested simulation/full rate samples
+
+            So, in total we would generate K number of full rate samples as described below:
+
+                                                K = M * G (#2)
+                                                - K: Number of simulation/full rate samples generated
+
+            And the number of leftover samples, R,  would be equal to:
+
+                                                R = M * ceil(N / M) - N (#3)
+                                                - R: Number of left over samples
+                                                - Thus: 0 <= R <= M-1
+
+            Based on this, the number of leftover samples is limited to [0, M-1], which is trival to work out for the 4
+            case. Hence this is where the -1 factor always will come from for buffer size, no matter the size of buffer.
+
+        2. Now, in our application we need to support non-descructive lookahead, that is generate samples ahead of time,
+           then recall them on the next call. This is needed for 2 purposes, 1st is local Tx / Channel needs for
+           lookahead, in this case the need is at full/simulation rate thus we wouldn't require a large buffer to do it.
+           The 2nd purpose is for downstream Rx pipeline processing, in that pipeline we work with gradually lower
+           sample rates and thus would need a much larger buffer in terms of base sample rate symbols.
+
+                                                N = V + L (#4)
+                                                - N: total number of samples requested
+                                                - V: valid input length
+                                                - L: lookahead length required
+
+            So, if a caller gives an input array of 20, but states that the valid input length is only 16, we have 4
+            lookahead samples, but still need to generate 20 total, noting however, we must ensure that the last 4
+            are passed back/applied to the lookahead BUT, also remain in the buffer at the end of the call. In this case
+            the math for the number of required generated samples is a bit different plugging (#4) into (#1) eq.:
+
+                                                K = M * ceil( (V + L) / M) (#5)
+                                                - K: Number of simulation/full rate samples generated
+                                                - M: interpolation/upsample factor
+                                                - V: valid input length
+                                                - L: lookahead length required
+
+            If we then consider than unlike in (#3), we do not use all N samples but only V samples, we can write a new
+            equation for the number of leftover samples, B`, using (#5) for when there is lookahead
+
+                                                B' = L + M*ceil((V+L)/M) - (V+L) (#6)
+                                                - Noting that (V+L) = N, thus L - N = V, which is correct
+
+                                                or...
+
+                                                B' = L + R (#7)
+                                                - R: Given by equation (#3) or as 0 <= R <= M-1
+
+            Thus, we want to support a given # of minimum lookahead with our buffer we can rearrange (#7) as,
+            and we can also easly calculate the maximum lookahead we can support with a given buffer size as well:
+
+                                                Buffer_size_look_min = L + M - 1
+                                                - L: Number of minimum support lookahead samples at sim./full rate
+                                                - M: interpolation/upsample factor
+
+                                                Lookahead_size_max = Buffer_size - M + 1
+                                                - M: interpolation/upsample factor
+        """
+        # Buffer size has been set to a common factor of at least 40 base rate samples (x640 upsampling factor)
+        # are just kept in memory to have a "deterministic" or known in this case, output for future data
+        self._low_output_buffer = empty(shape=(self.low_factor*172)-1, dtype=complex128)
         self.low_buffer_len = 0
-        self._high_output_buffer = empty(shape=(self.high_factor*4)-1, dtype=complex128)
+        self._high_output_buffer = empty(shape=(self.high_factor*6450)-1, dtype=complex128)
         self.high_buffer_len = 0
 
         if seed_seq is None:
@@ -492,11 +628,14 @@ class PhaseNoiseSimulator:
             self.seed_seq = seed_seq
         low_seed, high_seed = self.seed_seq.spawn(2)
 
-        # Create FIR coefficents for band generators and unsampling filters
+        # Create FIR coefficents for band generators
+        # i.e. filters that operate at the base sample rate (much lower than real rate)
+        # and filter white noise
         self.low_h_coef, self.high_h_coef = gen_phase_noise_mask_fir(ssb_mask, self.f_sim,
                                                                      self.low_factor, self.high_factor,
                                                                      self.low_n_h, self.high_n_h)
 
+        # U
         self.upsample_fir_low_h = sp_remez(4096, [0, 12E3, 40E3, self.f_sim/2], [1, 0], fs=self.f_sim)
         self.upsample_fir_high_h = sp_remez(512, [0, 1E6, 1.2E6, self.f_sim/2], [1, 0], fs=self.f_sim)
 
@@ -511,25 +650,32 @@ class PhaseNoiseSimulator:
                                              self.upsample_fir_high_h, high_seed)
         self.high_band_gen.warmup(5*self.high_h_coef.size)
 
-    def apply_phase_noise(self, signal_block: NDArray[complex128],
-                          valid_input_length: int | None = None) -> NDArray[complex128]:
-        """
-        Generate n_samp number of coloured noise samples by filtering white noise through a FIR PSD mask,
-        `ColouredNoiseGenerator.h_coef`, and upsampling by a factor and then filtering through a
-        interpolation filter, self.upsample_fir_h, to get to sampling rate: `f_sim`
+    def null_advance(self, n_samples: int, repeatable: bool = False) -> None:
+        if repeatable:
+            self.save_state()
 
-        :param signal_block: Input signal
-        :type signal_block: int
-        :param valid_input_length: The length of valid current BurstBlock samples being handled, indicates the number of
-         lookahead samples as: ``signal_block.size - valid_input_length``, for lookahead samples the internal state is
-         saved in such a way that we can generate continuous data for the next block called with identical values for
-         the lookahead samples as was previously called.
-        :type valid_input_length: int | None, default is None and thus internally set to signal_block.size
-        :return: Returns signal_block * exp(1j * phi(f)), where phi(f) is a coloured noise approximating the target mask
-        :rtype: NDArray[complex128]
+        empty_array = zeros(1, dtype=complex128)
+        self._apply_phase_noise(empty_array, n_samples, null_advance=True, null_size=n_samples)
+
+        if repeatable:
+            self.restore_state()
+
+    def _apply_phase_noise(self, signal_block: NDArray[complex128],
+                           valid_input_length: int | None = None,
+                           null_advance: bool = False,
+                           null_size: int = -1) -> NDArray[complex128] | None:
+        """
+        Function that applies phase noise to a given block of signal, being careful to store state for the last
+        `signal_block.size - valid_input_length` samples such that it can be used for lookahead continuity with
+        subsequent block. Refer to public method version for full documentation.
         """
         # generate phase noise samples from each block, then add them
-        n_samples = signal_block.size
+        if null_advance and null_size < 0:
+            raise ValueError("null_size must be non-negative")
+        if null_advance:
+            n_samples = null_size
+        else:
+            n_samples = signal_block.size
 
         if valid_input_length is None:
             valid_input_length = n_samples
@@ -545,7 +691,7 @@ class PhaseNoiseSimulator:
                 buffer_used = buffer_len
             else:
                 needed_samples = 0
-                buffer_used = signal_block.size
+                buffer_used = n_samples
             base_samples = (needed_samples + factor - 1) // factor
             return needed_samples, buffer_used, base_samples
 
@@ -615,6 +761,38 @@ class PhaseNoiseSimulator:
                                                                                          self.high_buffer_len]
             self.high_buffer_len = high_old_remaining
 
-        return (signal_block.reshape(-1) * exp(1j * pn_array)).reshape(signal_block.shape)
+        if not null_advance:
+            return (signal_block.reshape(-1) * exp(1j * pn_array)).reshape(signal_block.shape)
+        else:
+            return None
+
+    def apply_phase_noise(self, signal_block: NDArray[complex128], valid_input_length: int | None = None,
+                          repeatable: bool = False) -> NDArray[complex128]:
+        """
+        Generate n_samp number of coloured noise samples by filtering white noise through a FIR PSD mask,
+        `ColouredNoiseGenerator.h_coef`, and upsampling by a factor and then filtering through a
+        interpolation filter, self.upsample_fir_h, to get to sampling rate: `f_sim`
+
+        :param signal_block: Input signal
+        :type signal_block: int
+        :param valid_input_length: The length of valid current BurstBlock samples being handled, indicates the number of
+         lookahead samples as: ``signal_block.size - valid_input_length``, for lookahead samples the internal state is
+         saved in such a way that we can generate continuous data for the next block called with identical values for
+         the lookahead samples as was previously called.
+        :type valid_input_length: int | None, default is None and thus internally set to signal_block.size
+        :param repeatable: Wether or not the current call with modify rng and memory states or not
+        :type repeatable: bool, default is False
+        :return: Returns signal_block * exp(1j * phi(f)), where phi(f) is a coloured noise approximating the target mask
+        :rtype: NDArray[complex128]
+        """
+        if repeatable:
+            self.save_state()
+
+        signal_out = self._apply_phase_noise(signal_block, valid_input_length, null_advance=False)
+
+        if repeatable:
+            self.restore_state()
+
+        return signal_out  # type: ignore
 
 ###################################################################################################

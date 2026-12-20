@@ -393,3 +393,5 @@ notebook/templates/*.html
 tmp/
 .virtual_documents/
 
+# tetra_specific Files
+*.iq

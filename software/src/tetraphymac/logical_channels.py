@@ -5,6 +5,7 @@ MAC and perform the appropriate CRC, interleaving, encoding, and interleaving on
 are used in phyiscal channel bursts as uplink/downlink control, traffic, broadcast, or linearization blocks/subslots
 """
 from abc import ABC, abstractmethod
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import Literal, ClassVar, Self
 from numpy.random import SeedSequence, Generator, PCG64, randint
@@ -160,6 +161,41 @@ class LogicalChannelVD(ABC):
 
     def __str__(self) -> str:
         return f"{self.channel.value}"
+
+    def __deepcopy__(self, memo: dict) -> Self:  # type: ignore
+
+        new_channel = type(self).__new__(type(self))
+        # https://zetcode.com/python/dunder-deepcopy/, for memo usage for recusive copying
+        # need to set it before refering to current object attributes below
+        memo[id(self)] = new_channel
+
+        # Copy the numpy bit arrays
+        new_channel.type_1_blocks = deepcopy(self.type_1_blocks, memo)  # type: ignore
+        new_channel.type_2_blocks = deepcopy(self.type_2_blocks, memo)  # type: ignore
+        new_channel.type_3_blocks = deepcopy(self.type_3_blocks, memo)  # type: ignore
+        new_channel.type_4_blocks = deepcopy(self.type_4_blocks, memo)  # type: ignore
+        new_channel.type_5_blocks = deepcopy(self.type_5_blocks, memo)  # type: ignore
+
+        # Copy common runtime attributes and the crc result
+        new_channel.m = self.m
+        new_channel.crc_result = self.crc_result
+
+        # Traffic channels have a dynamically assigned interleaving depth
+        if isinstance(self, TrafficChannel):
+            new_channel.n = self.n
+
+        # Speech traffic ch's have dynamically assigned block sizes k1, k5 based on if they have stolen subslots
+        if isinstance(self, TCH_S):
+            new_channel.slot_length = self.slot_length  # type: ignore
+            new_channel.k1 = self.k1
+            new_channel.k5 = self.k5
+
+        # Copy the rng states (if we had re-init instead these would change)
+        new_channel.seed_seq = deepcopy(self.seed_seq, memo)  # type: ignore
+        new_channel.rng_gen = deepcopy(self.rng_gen, memo)  # type: ignore
+
+        return new_channel
+
 ###################################################################################################
 
 

@@ -1171,4 +1171,8 @@ class PropagationModel:
 
 
 class ChannelSimulator:
+    """
+    Higher level encapsulation of ProgationModel and interferes,
+    represents a the duplex link between a single MS and BS.
+    """
     pass  # Not implemented yet.

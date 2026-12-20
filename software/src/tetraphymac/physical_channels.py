@@ -11,7 +11,7 @@ It then constructs the 510 modulation bits for the burst using the logical chann
 phase adjustment bits, etc.
 
 """
-from typing import ClassVar, Protocol, Self
+from typing import ClassVar, Protocol, Self, overload
 from dataclasses import dataclass, field
 from functools import total_ordering
 
@@ -226,7 +226,7 @@ class TDMATime:
         """
         Returns True if current TDMATime object and `other` one are adjacent/bordering timeslots, else False
         """
-        return self.is_same_frame(other) and abs(other.timeslot - self.timeslot) == 1
+        return abs(other.timeslot - self.timeslot) == 1
 
     def copy(self) -> Self:
         return type(self)(absolute_counter=self.absolute_counter)
@@ -238,6 +238,12 @@ class TDMATime:
         t = self.copy()
         t.absolute_counter += other
         return t
+
+    @overload
+    def __sub__(self, other: "TDMATime") -> int: ...
+
+    @overload
+    def __sub__(self, other: int) -> Self: ...
 
     def __sub__(self, other: object) -> int | Self:
         if isinstance(other, TDMATime):
@@ -260,7 +266,7 @@ class TDMATime:
     def __radd__(self, other: object) -> Self:
         return self.__add__(other)
 
-    def __isub__(self, other: object) -> Self:
+    def __isub__(self, other: object) -> Self:  # type: ignore[misc]
         if not isinstance(other, int):
             return NotImplemented
 
@@ -430,11 +436,10 @@ class PhysicalChannel:
 @dataclass(slots=True, init=False, eq=False)
 class Burst():
     # class constants
-    sn_max: ClassVar[int]  # Max number of modulation symbols in burst
+    sn_max: ClassVar[int]  # Max number of modulation bits in burst
     start_guard_bit_period: ClassVar[int]  # The initial guard period / delay in bits (default)
     end_guard_bit_period: ClassVar[int]  # The end guard period in bits (default)
     subslot_width: ClassVar[int]  # How many subslots does the burst take up: 1 or 2
-    link_direction: ClassVar[LinkDirection]  # either DL or UL
 
     ALLOWED_PHY: ClassVar[set[PhysicalChannelType]]  # Permissible physical channel types for the burst class
     DEFAULT_PHY: ClassVar[PhysicalChannelType]  # Just a default phy, used in BurstStreamBuilder
@@ -447,6 +452,7 @@ class Burst():
     rf_carrier: RFCarrier
     burst_type: BurstContent = field(compare=False)  # either traffic, control, or mixed
     phy_channel_type: PhysicalChannelType = field(compare=False)  # The physical RF channel type (CP,TP,UP)
+    link_direction: LinkDirection = field(compare=False)  # either DL or UL
     mixed_burst: bool = field(compare=False)  # if the burst has traffic and control type logical channel blocks
     start_ramp_period: int = field(compare=False)  # Variable versions of start/end_guard_bit_period
     end_ramp_period: int = field(compare=False)    # that allow for dynamic ramping based on if we have continuous data
@@ -486,6 +492,13 @@ class Burst():
         # default is the guard delay periods, but burst building may change later on
         self.start_ramp_period = self.start_guard_bit_period
         self.end_ramp_period = self.end_guard_bit_period
+
+        # Validate if the timeslot is permitted for the carrier
+        # Note that forced mode applies to time checks only, in this case allowed timeslots despite being a
+        # physical channel attribute, is included in the forced scope, meaning it is possible to force this as well
+        if not self.forced and self.start_time.timeslot not in phy_channel.allowed_timeslots:
+            raise ValueError(f"Initialized burst start time timeslot is: {self.start_time.timeslot}"
+                             f" but this is not in phy_channel allowed timeslots: {phy_channel.allowed_timeslots}")
 
         self._validate_common()
 
@@ -528,12 +541,39 @@ class Burst():
             if not hasattr(type(self), name):
                 raise TypeError(f"{type(self).__name__} missing class constant {name}")
 
+    def __deepcopy__(self, memo: dict) -> Self:  # type: ignore
+        # Recreate the physical channel using the carrier (note carrier holds all important data for phy channel)
+        # since it is not contained within the original burst, but all important data is (rf_carrier, and phy_type)
+        phy_channel = PhysicalChannel(channel_type=self.phy_channel_type, carrier=self.rf_carrier)
+
+        # Simulation null bursts have a dynamic link direction, assigned usally from schedular
+        if isinstance(self, (SimulationNonActiveTxBurst, SimulationNonActiveTxSubslotBurst)):
+            new_burst = type(self)(phy_channel, tetra_time=self.start_time,
+                                   forced=self.forced, link_direction=self.link_direction)
+
+        else:
+            new_burst = type(self)(phy_channel, tetra_time=self.start_time, forced=self.forced)  # type: ignore
+
+        # register the copy with memo dict passed around for deepcopy, this is support to prevent recursive copy issues
+        # see https://zetcode.com/python/dunder-deepcopy/ for more info on memos
+        # need to set it before refering to current object attributes below
+        memo[id(self)] = new_burst
+
+        # Restore runtime burst configuration
+        new_burst.burst_type = self.burst_type
+        new_burst.mixed_burst = self.mixed_burst
+        new_burst.start_ramp_period = self.start_ramp_period
+        new_burst.end_ramp_period = self.end_ramp_period
+
+        return new_burst  # type: ignore
+
+
 ###################################################################################################
 
 
 class ControlUplink(Burst):
     __slots__ = ()
-    sn_max = 103
+    sn_max = 103*2
     start_guard_bit_period = 34
     end_guard_bit_period = 15
     subslot_width = 1
@@ -563,7 +603,7 @@ class ControlUplink(Burst):
                              f" invalid ssn of {input_logical_ch_ssn1.channel}")
         # Build the burst
         d = self.start_guard_bit_period
-        burst_bit_seq = empty(shape=(self.sn_max*2)+d+self.end_guard_bit_period, dtype=uint8)
+        burst_bit_seq = empty(shape=(self.sn_max)+d+self.end_guard_bit_period, dtype=uint8)
         burst_bit_seq[:d] = zeros(shape=self.start_guard_bit_period, dtype=uint8)   # guard period
         burst_bit_seq[d:4+d] = TAIL_BITS
         burst_bit_seq[d+4:88+d] = input_logical_ch_ssn1.type_5_blocks[0][:84]
@@ -582,7 +622,7 @@ class ControlUplink(Burst):
 
 class NormalUplinkBurst(Burst):
     __slots__ = ()
-    sn_max = 231
+    sn_max = 231*2
     start_guard_bit_period = 34
     end_guard_bit_period = 14
     subslot_width = 2
@@ -683,7 +723,7 @@ class NormalUplinkBurst(Burst):
 
         # Build the burst
         d = self.start_guard_bit_period
-        burst_bit_seq = empty(shape=(self.sn_max*2)+d+self.end_guard_bit_period, dtype=uint8)
+        burst_bit_seq = empty(shape=(self.sn_max)+d+self.end_guard_bit_period, dtype=uint8)
 
         burst_bit_seq[d:4+d] = TAIL_BITS
         burst_bit_seq[d+4:220+d] = input_logical_ch_bkn1.type_5_blocks[0][:216]
@@ -886,7 +926,7 @@ class NormalDownlinkMixin:
 
 class NormalContDownlinkBurst(NormalDownlinkMixin, Burst):
     __slots__ = ()
-    sn_max = 255
+    sn_max = 255*2
     start_guard_bit_period = 12
     end_guard_bit_period = 10
     subslot_width = 2
@@ -921,7 +961,7 @@ class NormalContDownlinkBurst(NormalDownlinkMixin, Burst):
         training_seq_index = tsi
 
         # Build the burst
-        burst_bit_seq = empty(shape=(self.sn_max*2), dtype=uint8)
+        burst_bit_seq = empty(shape=(self.sn_max), dtype=uint8)
         if ramp_up_down_state[0]:
             # if we are ramp up (TRUE), it means that this is the first burst
             burst_bit_seq[:12] = zeros(shape=self.start_guard_bit_period, dtype=uint8)
@@ -964,7 +1004,7 @@ class NormalContDownlinkBurst(NormalDownlinkMixin, Burst):
 
 class NormalDiscontDownlinkBurst(NormalDownlinkMixin, Burst):
     __slots__ = ()
-    sn_max = 246
+    sn_max = 246*2
     start_guard_bit_period = 10
     end_guard_bit_period = 8
     subslot_width = 2
@@ -998,7 +1038,7 @@ class NormalDiscontDownlinkBurst(NormalDownlinkMixin, Burst):
         training_seq_index = tsi
         # Build the burst
         d = self.start_guard_bit_period
-        burst_bit_seq = empty(shape=(self.sn_max*2)+d+self.end_guard_bit_period, dtype=uint8)
+        burst_bit_seq = empty(shape=(self.sn_max)+d+self.end_guard_bit_period, dtype=uint8)
 
         burst_bit_seq[d:2+d] = NORMAL_TRAINING_SEQUENCE[2][20:22]
         # temporarily skip phase adjustment bits g - [d+2:4+d]
@@ -1179,7 +1219,7 @@ class SynchronousDownlinkMixin:
 
 class SyncContDownlinkBurst(SynchronousDownlinkMixin, Burst):
     __slots__ = ()
-    sn_max = 255
+    sn_max = 255*2
     start_guard_bit_period = 12
     end_guard_bit_period = 10
     subslot_width = 2
@@ -1209,7 +1249,7 @@ class SyncContDownlinkBurst(SynchronousDownlinkMixin, Burst):
         self.mixed_burst = multiple_logical_ch_state
 
         # Build the burst
-        burst_bit_seq = empty(shape=(self.sn_max*2), dtype=uint8)
+        burst_bit_seq = empty(shape=(self.sn_max), dtype=uint8)
 
         if ramp_up_down_state[0]:
             # if we are ramp up (TRUE), it means that this is the first burst
@@ -1249,7 +1289,7 @@ class SyncContDownlinkBurst(SynchronousDownlinkMixin, Burst):
 
 class SyncDiscontDownlinkBurst(SynchronousDownlinkMixin, Burst):
     __slots__ = ()
-    sn_max = 246
+    sn_max = 246*2
     start_guard_bit_period = 10
     end_guard_bit_period = 8
     subslot_width = 2
@@ -1281,7 +1321,7 @@ class SyncDiscontDownlinkBurst(SynchronousDownlinkMixin, Burst):
 
         # Build the burst
         d = self.start_guard_bit_period
-        burst_bit_seq = empty(shape=(self.sn_max*2)+d+self.end_guard_bit_period, dtype=uint8)
+        burst_bit_seq = empty(shape=(self.sn_max)+d+self.end_guard_bit_period, dtype=uint8)
 
         burst_bit_seq[d:2+d] = NORMAL_TRAINING_SEQUENCE[2][20:22]
         # temporarily skip phase adjustment bits i - [d+2:4+d]
@@ -1324,7 +1364,7 @@ class SyncDiscontDownlinkBurst(SynchronousDownlinkMixin, Burst):
 
 class LinearizationUplinkBurst(Burst):
     __slots__ = ()
-    sn_max = 240
+    sn_max = 120*2
     start_guard_bit_period = 34    # not in the standard just chosen
     end_guard_bit_period = 15
     subslot_width = 1
@@ -1357,7 +1397,7 @@ class LinearizationUplinkBurst(Burst):
 
         # Build the burst
         d = self.start_guard_bit_period
-        burst_bit_seq = empty(shape=(self.sn_max*2)+d+self.end_guard_bit_period, dtype=uint8)
+        burst_bit_seq = empty(shape=(self.sn_max)+d+self.end_guard_bit_period, dtype=uint8)
         burst_bit_seq[0:d] = zeros(shape=self.start_guard_bit_period, dtype=uint8)
         burst_bit_seq[d:206+d] = input_logical_ch_ssn1.type_5_blocks[0][:206]
         # End guard bits
@@ -1370,3 +1410,55 @@ class LinearizationUplinkBurst(Burst):
         raise NotImplementedError
 
 ###################################################################################################
+
+
+class SimulationNonActiveTxBurst(Burst):
+    __slots__ = ()
+    sn_max = 510
+    start_guard_bit_period = 0
+    end_guard_bit_period = 0
+    subslot_width = 2
+
+    ALLOWED_PHY = {PhysicalChannelType.CONTROL_CHANNEL, PhysicalChannelType.TRAFFIC_CHANNEL,
+                   PhysicalChannelType.UNASGN_CHANNEL}
+    DEFAULT_PHY = PhysicalChannelType.TRAFFIC_CHANNEL
+    CONTINUITY_MODE = BurstContinuity.ISOLATED
+    CONTINUITY_COMPATIBLE_BURST_TYPES = set()
+    CONTINUITY_BURST_TYPE = VDBurstTypes.SIMULATION_NULL_BURST
+
+    def __init__(self, phy_channel: PhysicalChannel, tetra_time: TDMATime | None = None, forced: bool = False, *,
+                 link_direction: LinkDirection = LinkDirection.DOWNLINK):
+        self.link_direction = link_direction
+        super().__init__(phy_channel, tetra_time, forced)
+
+    def construct_burst_sequence(self) -> None:
+        return None
+
+    def deconstuct_burst_sequence(self) -> None:
+        raise NotImplementedError
+
+
+class SimulationNonActiveTxSubslotBurst(Burst):
+    __slots__ = ()
+    sn_max = 255
+    start_guard_bit_period = 0
+    end_guard_bit_period = 0
+    subslot_width = 1
+
+    ALLOWED_PHY = {PhysicalChannelType.CONTROL_CHANNEL, PhysicalChannelType.TRAFFIC_CHANNEL,
+                   PhysicalChannelType.UNASGN_CHANNEL}
+    DEFAULT_PHY = PhysicalChannelType.TRAFFIC_CHANNEL
+    CONTINUITY_MODE = BurstContinuity.ISOLATED
+    CONTINUITY_COMPATIBLE_BURST_TYPES = set()
+    CONTINUITY_BURST_TYPE = VDBurstTypes.SIMULATION_NULL_BURST
+
+    def __init__(self, phy_channel: PhysicalChannel, tetra_time: TDMATime | None = None, forced: bool = False, *,
+                 link_direction: LinkDirection = LinkDirection.UPLINK):
+        self.link_direction = link_direction
+        super().__init__(phy_channel, tetra_time, forced)
+
+    def construct_burst_sequence(self) -> None:
+        return None
+
+    def deconstuct_burst_sequence(self) -> None:
+        raise NotImplementedError
