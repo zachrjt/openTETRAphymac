@@ -294,7 +294,7 @@ def tx_wideband_noise_measurement(tx_data: NDArray[complex64], sn0: int, snmax: 
     return results_dict
 
 
-def psd_welch(tx_data: NDArray[complex64],
+def psd_welch(tx_data: NDArray[complex128],
               sn0: int, snmax: int, sample_rate: float,
               onesided: bool = False,
               nperseg: int = 32768,

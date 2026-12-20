@@ -18,9 +18,10 @@ testing.
 """
 from abc import ABC, abstractmethod
 from typing import Literal
+from copy import deepcopy
 
 from numpy import complex64, float64, zeros, uint8, \
-     int64, concatenate, full, zeros_like, repeat, complex128, pad, ceil, empty
+     int64, concatenate, full, repeat, complex128, pad, ceil
 from numpy.random import SeedSequence
 from numpy.typing import NDArray
 
@@ -43,7 +44,7 @@ from .constants import TX_BB_SAMPLING_FACTOR, TRANSMIT_SIMULATION_SAMPLING_FACTO
                        TX_HALFBAND2_Q17_COEFFICIENTS, TX_HALFBAND3_FLOAT_COEFFICIENTS, \
                        TX_HALFBAND3_Q17_COEFFICIENTS, TX_LPF_FLOAT_COEFFICIENTS, TX_LPF_Q17_COEFFICIENTS, \
                        TX_RRC_FLOAT_COEFFICIENTS, TX_RRC_Q17_COEFFICIENTS, TETRA_SYMBOL_RATE, StreamPosition, \
-                       TIMESLOT_SYMBOL_LENGTH, TIMESLOT_SUBSLOT_LENGTH
+                       TIMESLOT_SYMBOL_LENGTH, TIMESLOT_SUBSLOT_LENGTH, SUBSLOT_SAMPLE_LENGTH_SIM_RATE
 from .modulation import dqpsk_modulator
 from .impairments import PhaseNoiseSimulator
 
@@ -82,7 +83,7 @@ class RFTransmitter(ABC):
 
     # Modulation stage attributes
     phase_ref: complex64
-    phase_ref_save: complex64
+    _phase_ref_save: complex64
 
     # Baseband processing stage attributes
     rrc_filter_stage: DSPsymmetricFilterStage
@@ -91,7 +92,7 @@ class RFTransmitter(ABC):
     halfband_2_stage: DSPsymmetricFilterStage
     halfband_3_stage: DSPsymmetricFilterStage
 
-    baseband_stage_delay_output_rate: int
+    baseband_stage_delay_at_output_rate: int
     baseband_stage_output_rate: int
 
     bessel_filter = bessel(9, 100E3, btype='lowpass', analog=False,
@@ -99,7 +100,7 @@ class RFTransmitter(ABC):
     _q_bessel_state: NDArray[float64]
     _i_bessel_state: NDArray[float64]
 
-    analog_reconstruction_delay_output_rate: float
+    analog_reconstruction_delay_at_output_rate: int
     analog_reconstruction_output_rate: int
 
     # Mixer stage attributes
@@ -118,6 +119,35 @@ class RFTransmitter(ABC):
     # The last transmitted burst important attributes are stored in a metadata
     # dataclass for easy frozen accesss, used to confirm continuity
     previous_tx_burst: BurstBlockMetadata | None
+    _previous_tx_burst_save: BurstBlockMetadata | None
+
+    def save_state(self) -> None:
+        self._phase_ref_save = self.phase_ref
+        self._i_bessel_state_save = self._i_bessel_state.copy()
+        self._q_bessel_state_save = self._q_bessel_state.copy()
+
+        self._previous_tx_burst_save = deepcopy(self.previous_tx_burst)
+
+        # Shared digital dsp stages
+        self.rrc_filter_stage.save_state()
+        self.clean_filter_stage.save_state()
+        self.halfband_1_stage.save_state()
+        self.halfband_2_stage.save_state()
+        self.halfband_3_stage.save_state()
+
+    def restore_state(self) -> None:
+        self.phase_ref = self._phase_ref_save
+        self._i_bessel_state = self._i_bessel_state_save.copy()
+        self._q_bessel_state = self._q_bessel_state_save.copy()
+
+        self.previous_tx_burst = deepcopy(self._previous_tx_burst_save)
+
+        # Shared digital dsp stages
+        self.rrc_filter_stage.restore_state()
+        self.clean_filter_stage.restore_state()
+        self.halfband_1_stage.restore_state()
+        self.halfband_2_stage.restore_state()
+        self.halfband_3_stage.restore_state()
 
     @staticmethod
     def _modulate_burst_block(burst_block: BurstBlock,
@@ -148,16 +178,20 @@ class RFTransmitter(ABC):
         # Analog reconstruction variables
         self._q_bessel_state = zeros(shape=0, dtype=float64)
         self._i_bessel_state = zeros(shape=0, dtype=float64)
-        self.analog_reconstruction_delay_output_rate = TX_ANALOG_GROUP_DELAY_AT_640SPS + ZOH_DELAY
+        self._i_bessel_state_save = zeros(shape=0, dtype=float64)
+        self._q_bessel_state_save = zeros(shape=0, dtype=float64)
+
+        self.analog_reconstruction_delay_at_output_rate = int(TX_ANALOG_GROUP_DELAY_AT_640SPS + ZOH_DELAY)
         self.analog_reconstruction_output_rate = TX_BB_SAMPLING_FACTOR * TRANSMIT_SIMULATION_SAMPLING_FACTOR
 
         # Mixer stage variables
         self.mixer_stage_gain_db = -12.9
 
         self.previous_tx_burst = None
+        self._previous_tx_burst_save = None
 
         self.phase_ref = complex64(1 + 0j)
-        self.phase_ref_save = complex64(1 + 0j)
+        self._phase_ref_save = complex64(1 + 0j)
 
     @abstractmethod
     def _baseband_processing(self, symbol_complex_data: NDArray[complex64],
@@ -173,8 +207,8 @@ class RFTransmitter(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    def _dac_conversion(self, i_ch: NDArray[int64 | float64], q_ch: NDArray[int64 | float64]
-                        ) -> tuple[NDArray[float64], NDArray[float64]]:
+    def _dac_conversion(self, i_ch: NDArray[int64 | float64], q_ch: NDArray[int64 | float64],
+                        lookahead_length: int | None = None) -> tuple[NDArray[float64], NDArray[float64]]:
         """
         Base abstract method that converts baseband processed data into dac code representation, applying
         non linearities
@@ -187,7 +221,8 @@ class RFTransmitter(ABC):
 
     def _analog_reconstruction(self, i_ch: NDArray[float64],
                                q_ch: NDArray[float64],
-                               burst_stream_position: StreamPosition,
+                               prepend_flush: bool,
+                               append_flush: bool,
                                lookahead_length: int | None = None) -> NDArray[complex128]:
         """
         Takes in DAC codes at rate Rs, converts to real floats with ZOH with
@@ -198,79 +233,88 @@ class RFTransmitter(ABC):
         if lookahead_length is None:
             lookahead_length = 0
 
-        if lookahead_length > i_ch.size or lookahead_length < 0:
-            raise ValueError(f"Passed lookahead_length is: {lookahead_length}, which is out of expected range of"
-                             f" [0, signal size: {i_ch.size}]")
-        if lookahead_length > 0 and burst_stream_position in (StreamPosition.ISOLATED_BURST, StreamPosition.END_BURST):
-            raise ValueError(f"Passed lookahead_length is: {lookahead_length}, but stream position is:"
-                             f" {burst_stream_position}, which is not supported")
-
         if i_ch.size != q_ch.size:
             raise ValueError(f"Expected i_ch: {i_ch.size} and q_ch: {q_ch.size} to match")
-        valid_input_length = i_ch - lookahead_length
 
-        # 1. ZOH at TRANSMIT_SIMULATION_SAMPLING_FACTOR to the simulation sample rate
-        i_float_data = repeat(i_ch, TRANSMIT_SIMULATION_SAMPLING_FACTOR)
-        q_float_data = repeat(q_ch, TRANSMIT_SIMULATION_SAMPLING_FACTOR)
+        if lookahead_length < 0 or lookahead_length >= i_ch.size:
+            raise ValueError(f"Invalid lookahead length: {lookahead_length}, for input size: {i_ch.size}")
 
-        # 2. Perform analog reconstruction filtering
-        # Apply filtering to each channel individually
+        if append_flush and lookahead_length:
+            raise ValueError("Cannot append flush when also provided lookahead segment")
+
+        factor = TRANSMIT_SIMULATION_SAMPLING_FACTOR
+
+        # Length at DAC/Baseband rate (x10 less than output rate)
+        valid_input_length = i_ch.size - lookahead_length
+
+        # 1. ZOH at TRANSMIT_SIMULATION_SAMPLING_FACTOR up to the simulation sample rate
+        i_float_data = repeat(i_ch, factor)
+        q_float_data = repeat(q_ch, factor)
+
+        # Lengths at simulation/output rate
+        valid_output_length = valid_input_length * factor
+        output_length = i_ch.size * factor
+
+        # 2. Init filter state if required
+        n_sections = self.bessel_filter.shape[0]
         if self._i_bessel_state.size == 0:
             # Set the initial conditions to zero out the filter state for the first burst
-            self._i_bessel_state = zeros(shape=(self.bessel_filter.size, 2), dtype=float64)
-            self._q_bessel_state = zeros(shape=(self.bessel_filter.size, 2), dtype=float64)
-        elif burst_stream_position in (StreamPosition.ISOLATED_BURST, StreamPosition.START_BURST):
-            # If we discontinuous with previous bursts filter would have rang out, thus reset as well
+            self._i_bessel_state = zeros((n_sections, 2), dtype=float64)
+            self._q_bessel_state = zeros((n_sections, 2), dtype=float64)
+
+        # 3. Perform padding as required
+        pad_length = 2 * TX_BB_SAMPLING_FACTOR * factor
+        prepend_length = pad_length if prepend_flush else 0
+        append_length = pad_length if append_flush else 0
+        pads = (prepend_length, append_length)
+
+        if prepend_flush:
             self._i_bessel_state.fill(0.0)
             self._q_bessel_state.fill(0.0)
 
-        # If we are not continuous with previous burst then we can pre-pend a pad
-        # If we are not continuous with subsequent burst then we can post-pend a pad
-        # Pad lengths are just set to 2 symbols
-        pad_len = 2 * TRANSMIT_SIMULATION_SAMPLING_FACTOR * TX_BB_SAMPLING_FACTOR
-        pads = (0 if burst_stream_position in (StreamPosition.MIDDLE_BURST, StreamPosition.END_BURST) else pad_len,
-                0 if burst_stream_position in (StreamPosition.START_BURST, StreamPosition.MIDDLE_BURST) else pad_len)
         i_float_data = pad(i_float_data, pads, 'constant', constant_values=(i_ch[0], i_ch[-1]))
         q_float_data = pad(q_float_data, pads, 'constant', constant_values=(q_ch[0], q_ch[-1]))
 
-        if lookahead_length > 0:
-            allocate_size = i_ch.size + pads[0] + pads[1]
-            analog_i = empty(shape=allocate_size, dtype=float64)
-            analog_q = empty(shape=allocate_size, dtype=float64)
-            valid_segment_length = valid_input_length + pads[0]
+        # 4. Perform filtering
+        valid_end = prepend_length + valid_output_length
+        avail_lookahead = i_float_data.size - valid_end
 
-            # We filter the entire valid data length and save the filter state
-            analog_i[:valid_segment_length], self._i_bessel_state = sosfilt(self.bessel_filter,
-                                                                            i_float_data[:valid_segment_length],
-                                                                            zi=self._i_bessel_state)
-            analog_q[:valid_segment_length], self._q_bessel_state = sosfilt(self.bessel_filter,
-                                                                            q_float_data[:valid_segment_length],
-                                                                            zi=self._q_bessel_state)
-            # Then process the lookahead samples however, we do not update the filter state
-            analog_i[valid_segment_length:], _ = sosfilt(self.bessel_filter,
-                                                         i_float_data[valid_segment_length:],
-                                                         zi=self._i_bessel_state)
-            analog_q[valid_segment_length:], _ = sosfilt(self.bessel_filter,
-                                                         q_float_data[valid_segment_length:],
-                                                         zi=self._q_bessel_state)
+        if avail_lookahead < self.analog_reconstruction_output_rate:
+            raise ValueError("Insufficient analog lookahead for delay compensation: " +
+                             f"need {self.analog_reconstruction_output_rate}, got {avail_lookahead} samples")
+
+        # 5. Filter non-lookahead portions of input data, saving the state
+        i_valid, i_state = sosfilt(self.bessel_filter, i_float_data[:valid_end], zi=self._i_bessel_state)
+        q_valid, q_state = sosfilt(self.bessel_filter, q_float_data[:valid_end], zi=self._q_bessel_state)
+
+        # 6. Filter the lookahead portion, but dont commit its' ending state
+        if avail_lookahead:
+            i_lookahead, _ = sosfilt(self.bessel_filter, i_float_data[valid_end:], zi=i_state)
+            q_lookahead, _ = sosfilt(self.bessel_filter, q_float_data[valid_end:], zi=q_state,)
+            i_filtered = concatenate((i_valid, i_lookahead))
+            q_filtered = concatenate((q_valid, q_lookahead))
         else:
-            analog_i, self._i_bessel_state = sosfilt(self.bessel_filter, i_float_data, zi=self._i_bessel_state)
-            analog_q, self._q_bessel_state = sosfilt(self.bessel_filter, q_float_data, zi=self._q_bessel_state)
+            i_filtered = i_valid
+            q_filtered = q_valid
 
-        # Discard padding
-        start = pads[0]
-        if pads[1]:
-            stop = -pads[1]
+        # Commit only the state we saved at end of the valid segment before lookahead
+        self._i_bessel_state = i_state
+        self._q_bessel_state = q_state
+
+        # 7. Remove prepend and compensate for the analog delay
+        output_start = prepend_length + self.analog_reconstruction_output_rate
+        valid_output_end = valid_end + self.analog_reconstruction_output_rate
+
+        if append_flush:
+            output_end = valid_output_end
         else:
-            stop = None
+            output_end = prepend_length + output_length
 
-        analog_i = analog_i[start:stop]
-        analog_q = analog_q[start:stop]
+        i_out = i_filtered[output_start:output_end]
+        q_out = q_filtered[output_start:output_end]
 
-        # 3. Convert to complex signal
-        bb_signal = zeros_like(analog_i, dtype=complex128)
-        bb_signal[:] = (analog_i + 1j*analog_q).astype(complex128)
-        return bb_signal
+        # 8. Combine the I and Q channels
+        return (i_out + 1j * q_out).astype(complex128)
 
     @abstractmethod
     def _direct_upconversion_mixer(self, bb_signal: NDArray[complex128],
@@ -285,6 +329,13 @@ class RFTransmitter(ABC):
         # Carrier leakage
         # Carrier frequency offset (CFO)
         # phase noise
+        raise NotImplementedError
+
+    @abstractmethod
+    def _null_advance_mixer(self, n_subslots: int) -> None:
+        """
+        base abstract method that advances a transmitter implementations mixer by `n_subslots` if it is present
+        """
         raise NotImplementedError
 
     @abstractmethod
@@ -510,6 +561,10 @@ class RFTransmitter(ABC):
             find_analog_digital_processing_segments_in_burst_list(tx_burst_blocks, digital_prepend_flush_flag,
                                                                   analog_prepend_flush_flag, lookahead_burst)
 
+        # Save state before processing digitally if in repeatable mode
+        if repeatable:
+            self.save_state()
+
         # 6. Process digital segments
         for digital_segment in digital_segments:
             start_index, end_index, prepend_flush, append_flush = digital_segment
@@ -618,7 +673,7 @@ class RFTransmitter(ABC):
 
                 # Determine remaining lookahead after digital delay compensation
                 digital_lookahead_length = lookahead_samples_at_base_rate * TX_BB_SAMPLING_FACTOR \
-                    - self.baseband_stage_delay_output_rate
+                    - self.baseband_stage_delay_at_output_rate
 
                 if digital_lookahead_length > lookahead_burst_length:
                     raise ValueError("Required digital lookahead exceeds physical duration of lookahead burst")
@@ -627,13 +682,118 @@ class RFTransmitter(ABC):
                 tx_burst_blocks[-1].lookahead_samples = \
                     (i_ch[:digital_lookahead_length], q_ch[:digital_lookahead_length])  # type: ignore
 
-        # -. Commit previous burst meta_data
-        if not repeatable:
-            self.previous_tx_burst = tx_burst_blocks[-1].get_metadata()
-
         if debug_return_stage == 'dsp':
+            if repeatable:
+                self.restore_state()
+            else:
+                self.previous_tx_burst = tx_burst_blocks[-1].get_metadata()
             return tx_burst_blocks
 
+        # 7. Process analog segments
+        for seg_index, analog_segment in enumerate(analog_segments):
+            # 7a. concatenate the blocks samples data together
+            start_index, end_index, prepend_flush, append_flush = analog_segment
+
+            # Calculate the null time between this segment and the last burst
+            null_subslots = 0
+            if seg_index == 0:
+                if self.previous_tx_burst is not None:
+                    gap = tx_burst_blocks[start_index].start_time - self.previous_tx_burst.end_time
+                    # We allow for retransmissions so this covers that case
+                    if gap > 0:
+                        null_subslots = gap
+            else:
+                null_end_index = analog_segments[seg_index-1][1]
+                null_subslots = tx_burst_blocks[start_index].start_time - tx_burst_blocks[null_end_index].end_time
+
+            segment_i_parts: list[NDArray[float64 | int64]] = []
+            segment_q_parts: list[NDArray[float64 | int64]] = []
+            samples_per_block: list[int] = []
+
+            for index in range(start_index, end_index+1):
+                burst_block = tx_burst_blocks[index]
+                if not isinstance(burst_block.samples, tuple):
+                    raise ValueError(f"Expected I,Q tuple data in `burst.samples` at index: {index}")
+
+                i_ch, q_ch = burst_block.samples
+                if i_ch.size != q_ch.size:
+                    raise ValueError(f"Size of i_ch: {i_ch.size} doesn't match q_ch: {q_ch.size}; @ index: {index}")
+
+                segment_i_parts.append(i_ch)
+                segment_q_parts.append(q_ch)
+
+                # store the length of the original data so we can extract later on
+                samples_per_block.append(i_ch.size)
+
+            # Attach lookahead when on the last segmetn
+            segment_lookahead_length = 0
+            if seg_index == len(analog_segments)-1:
+                last_block = tx_burst_blocks[end_index]
+
+                if last_block.lookahead_samples is not None:
+                    if not isinstance(last_block.lookahead_samples, tuple):
+                        raise ValueError(f"Expected I,Q tuple data in `burst.lookahead_samples` at index: {end_index}")
+                    i_ch, q_ch = last_block.lookahead_samples
+                    if i_ch.size != q_ch.size:
+                        raise ValueError(f"Size of i_ch: {i_ch.size} doesn't match q_ch: {q_ch.size}; @" +
+                                         f" {end_index} lookahead")
+
+                    segment_i_parts.append(i_ch)
+                    segment_q_parts.append(q_ch)
+                    # Store original lookahead length value seperately for extraction later
+                    segment_lookahead_length = i_ch.size
+
+            segment_i = concatenate(segment_i_parts)
+            segment_q = concatenate(segment_q_parts)
+
+            # 7.b Convert digital samples to dac float representation
+            dac_i, dac_q = self._dac_conversion(segment_i, segment_q, lookahead_length=segment_lookahead_length)
+
+            # 7.c Analog reconstruction at full simulation rate
+            analog_data = self._analog_reconstruction(dac_i, dac_q, prepend_flush, append_flush,
+                                                      lookahead_length=segment_lookahead_length)
+            committed_analog_length = sum(samples_per_block) * TRANSMIT_SIMULATION_SAMPLING_FACTOR
+            analog_lookahead_length = analog_data.size - committed_analog_length
+
+            if analog_data.size < committed_analog_length:
+                raise ValueError(f"Analog reconstruction stage returned too little: expected {committed_analog_length}"
+                                 f", got {analog_data.size}")
+
+            # 7.d Apply upconversion/mixer non-linearities
+            if not debug_return_stage == 'baseband':
+                # Handle advancing state for null periods between segments
+                if null_subslots > 0:
+                    self._null_advance_mixer(null_subslots)
+                # Process this segment
+                analog_data = self._direct_upconversion_mixer(analog_data, lookahead_length=analog_lookahead_length)
+
+                if analog_data.size != committed_analog_length + analog_lookahead_length:
+                    raise ValueError(f"Mixer returned {analog_data.size} samples, expected: " +
+                                     f"{committed_analog_length + analog_lookahead_length}")
+
+            # 7.e Distribute the analog samples back into the blocks
+            sample_offset = 0
+            for block_offset, index in enumerate(range(start_index, end_index+1)):
+                burst_block = tx_burst_blocks[index]
+                output_samples = (samples_per_block[block_offset] * TRANSMIT_SIMULATION_SAMPLING_FACTOR)
+                sample_end = sample_offset + output_samples
+                if sample_end > analog_data.size:
+                    raise ValueError(f"Expected block sample end index: {sample_end}, end index: {analog_data.size-1}")
+
+                burst_block.samples = analog_data[sample_offset:sample_end]
+                sample_offset = sample_end
+
+            # Handle the lookahead extraction
+            last_block = tx_burst_blocks[end_index]
+            if analog_lookahead_length > 0:
+                last_block.lookahead_samples = analog_data[sample_offset:]
+            else:
+                last_block.lookahead_samples = None
+
+        if repeatable:
+            self.restore_state()
+        else:
+            self.previous_tx_burst = tx_burst_blocks[-1].get_metadata()
         return tx_burst_blocks
 
 
@@ -649,6 +809,20 @@ class RealTransmitter(RFTransmitter):
     mixer_phase_noise: PhaseNoiseSimulator
     realistic_dac: RealisticTETRADAC
     realistic_mixer: RealisticTETRAQuadratureMixer
+
+    def save_state(self) -> None:
+        super().save_state()
+
+        self.mixer_phase_noise.save_state()
+        self.realistic_dac.save_state()
+        self.realistic_mixer.save_state()
+
+    def restore_state(self) -> None:
+        super().restore_state()
+
+        self.mixer_phase_noise.restore_state()
+        self.realistic_dac.restore_state()
+        self.realistic_mixer.restore_state()
 
     def __init__(self, seed_seq: SeedSequence | None = None):
         super().__init__(seed_seq)
@@ -667,7 +841,7 @@ class RealTransmitter(RFTransmitter):
         delay += self.halfband_1_stage.group_delay_input * 8
         delay += self.halfband_2_stage.group_delay_input * 4
         delay += self.halfband_3_stage.group_delay_input * 2
-        self.baseband_stage_delay_output_rate = int(ceil(delay))
+        self.baseband_stage_delay_at_output_rate = int(ceil(delay))
         self.baseband_stage_output_rate = TX_BB_SAMPLING_FACTOR * TETRA_SYMBOL_RATE
 
         # DAC conversion variables
@@ -693,10 +867,17 @@ class RealTransmitter(RFTransmitter):
         # PA stage variables
 
         # Calculate overall delay
-        delay = self.baseband_stage_delay_output_rate * TRANSMIT_SIMULATION_SAMPLING_FACTOR
-        delay += self.analog_reconstruction_delay_output_rate
+        delay = self.baseband_stage_delay_at_output_rate * TRANSMIT_SIMULATION_SAMPLING_FACTOR
+        delay += self.analog_reconstruction_delay_at_output_rate
         delay += self.mixer_stage_delay_output_rate
         self.total_delay_at_output_rate = delay
+
+    def _null_advance_mixer(self, n_subslots: int):
+        """
+        base abstract method that advances a transmitter implementations mixer by `n_subslots` if it is present
+        """
+        n_samples = n_subslots * SUBSLOT_SAMPLE_LENGTH_SIM_RATE
+        self.mixer_phase_noise.null_advance(n_samples)
 
     def _baseband_processing(self, symbol_complex_data: NDArray[complex64],
                              burst_ramp_periods: tuple[int, int],
@@ -746,7 +927,7 @@ class RealTransmitter(RFTransmitter):
         valid_length = (insulated_input_data.size - lookahead_length - end_offset)
         avail_lookahead = (insulated_input_data.size - valid_length) * TX_BB_SAMPLING_FACTOR
 
-        if avail_lookahead < self.baseband_stage_delay_output_rate:
+        if avail_lookahead < self.baseband_stage_delay_at_output_rate:
             raise ValueError("Insufficient lookahead for group delay compensation")
 
         # 3. Perform RRC filtering
@@ -764,9 +945,9 @@ class RealTransmitter(RFTransmitter):
         # 8. Extract useful part of burst
         usable_output_length = insulated_input_data.size * TX_BB_SAMPLING_FACTOR
         prepend_length = start_offset * TX_BB_SAMPLING_FACTOR
-        pre_trim = prepend_length + self.baseband_stage_delay_output_rate
+        pre_trim = prepend_length + self.baseband_stage_delay_at_output_rate
 
-        valid_output_end = valid_length + self.baseband_stage_delay_output_rate
+        valid_output_end = valid_length + self.baseband_stage_delay_at_output_rate
 
         if append_flush:
             # discard all remaining append flushing
@@ -862,7 +1043,7 @@ class IdealTransmitter(RFTransmitter):
         delay += self.halfband_1_stage.group_delay_input * 8
         delay += self.halfband_2_stage.group_delay_input * 4
         delay += self.halfband_3_stage.group_delay_input * 2
-        self.baseband_stage_delay_output_rate = int(ceil(delay))
+        self.baseband_stage_delay_at_output_rate = int(ceil(delay))
         self.baseband_stage_output_rate = TX_BB_SAMPLING_FACTOR * TETRA_SYMBOL_RATE
 
         # DAC conversion variables
@@ -878,10 +1059,16 @@ class IdealTransmitter(RFTransmitter):
         # PA stage variables
 
         # Calculate overall delay
-        delay = self.baseband_stage_delay_output_rate * TRANSMIT_SIMULATION_SAMPLING_FACTOR
-        delay += self.analog_reconstruction_delay_output_rate
+        delay = self.baseband_stage_delay_at_output_rate * TRANSMIT_SIMULATION_SAMPLING_FACTOR
+        delay += self.analog_reconstruction_delay_at_output_rate
         delay += self.mixer_stage_delay_output_rate
         self.total_delay_at_output_rate = delay
+
+    def _null_advance_mixer(self, n_subslots: int):
+        """
+        Method that advances a transmitter implementations mixer by `n_subslots` if it is present
+        """
+        pass
 
     def _baseband_processing(self, symbol_complex_data: NDArray[complex64],
                              burst_ramp_periods: tuple[int, int],
@@ -931,7 +1118,7 @@ class IdealTransmitter(RFTransmitter):
         valid_length = (insulated_input_data.size - lookahead_length - end_offset)
         avail_lookahead = (insulated_input_data.size - valid_length) * TX_BB_SAMPLING_FACTOR
 
-        if avail_lookahead < self.baseband_stage_delay_output_rate:
+        if avail_lookahead < self.baseband_stage_delay_at_output_rate:
             raise ValueError("Insufficient lookahead for group delay compensation")
 
         # 3. Perform RRC filtering
@@ -949,9 +1136,9 @@ class IdealTransmitter(RFTransmitter):
         # 8. Extract useful part of burst
         usable_output_length = insulated_input_data.size * TX_BB_SAMPLING_FACTOR
         prepend_length = start_offset * TX_BB_SAMPLING_FACTOR
-        pre_trim = prepend_length + self.baseband_stage_delay_output_rate
+        pre_trim = prepend_length + self.baseband_stage_delay_at_output_rate
 
-        valid_output_end = valid_length + self.baseband_stage_delay_output_rate
+        valid_output_end = valid_length + self.baseband_stage_delay_at_output_rate
 
         if append_flush:
             # discard all remaining append flushing

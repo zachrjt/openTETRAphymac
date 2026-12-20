@@ -650,15 +650,32 @@ class PhaseNoiseSimulator:
                                              self.upsample_fir_high_h, high_seed)
         self.high_band_gen.warmup(5*self.high_h_coef.size)
 
+    def null_advance(self, n_samples: int, repeatable: bool = False) -> None:
+        if repeatable:
+            self.save_state()
+
+        empty_array = zeros(1, dtype=complex128)
+        self._apply_phase_noise(empty_array, n_samples, null_advance=True, null_size=n_samples)
+
+        if repeatable:
+            self.restore_state()
+
     def _apply_phase_noise(self, signal_block: NDArray[complex128],
-                           valid_input_length: int | None = None) -> NDArray[complex128]:
+                           valid_input_length: int | None = None,
+                           null_advance: bool = False,
+                           null_size: int = -1) -> NDArray[complex128] | None:
         """
         Function that applies phase noise to a given block of signal, being careful to store state for the last
         `signal_block.size - valid_input_length` samples such that it can be used for lookahead continuity with
         subsequent block. Refer to public method version for full documentation.
         """
         # generate phase noise samples from each block, then add them
-        n_samples = signal_block.size
+        if null_advance and null_size < 0:
+            raise ValueError("null_size must be non-negative")
+        if null_advance:
+            n_samples = null_size
+        else:
+            n_samples = signal_block.size
 
         if valid_input_length is None:
             valid_input_length = n_samples
@@ -674,7 +691,7 @@ class PhaseNoiseSimulator:
                 buffer_used = buffer_len
             else:
                 needed_samples = 0
-                buffer_used = signal_block.size
+                buffer_used = n_samples
             base_samples = (needed_samples + factor - 1) // factor
             return needed_samples, buffer_used, base_samples
 
@@ -744,7 +761,10 @@ class PhaseNoiseSimulator:
                                                                                          self.high_buffer_len]
             self.high_buffer_len = high_old_remaining
 
-        return (signal_block.reshape(-1) * exp(1j * pn_array)).reshape(signal_block.shape)
+        if not null_advance:
+            return (signal_block.reshape(-1) * exp(1j * pn_array)).reshape(signal_block.shape)
+        else:
+            return None
 
     def apply_phase_noise(self, signal_block: NDArray[complex128], valid_input_length: int | None = None,
                           repeatable: bool = False) -> NDArray[complex128]:
@@ -768,11 +788,11 @@ class PhaseNoiseSimulator:
         if repeatable:
             self.save_state()
 
-        signal_out = self._apply_phase_noise(signal_block, valid_input_length)
+        signal_out = self._apply_phase_noise(signal_block, valid_input_length, null_advance=False)
 
         if repeatable:
             self.restore_state()
 
-        return signal_out
+        return signal_out  # type: ignore
 
 ###################################################################################################

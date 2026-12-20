@@ -64,23 +64,24 @@ class RealisticTETRADAC:
     i_ch_dac_inl_dnl_noise_buffer: None | NDArray[float64]
     q_ch_dac_inl_dnl_noise_buffer: None | NDArray[float64]
 
-    i_ch_dac_inl_dnl_noise_buffer_save: None | NDArray[float64]
-    q_ch_dac_inl_dnl_noise_buffer_save: None | NDArray[float64]
+    _i_ch_dac_inl_dnl_noise_buffer_save: None | NDArray[float64]
+    _q_ch_dac_inl_dnl_noise_buffer_save: None | NDArray[float64]
 
     def save_state(self):
         if self.i_ch_dac_inl_dnl_noise_buffer is not None and self.q_ch_dac_inl_dnl_noise_buffer is not None:
-            self.i_ch_dac_inl_dnl_noise_buffer_save = self.i_ch_dac_inl_dnl_noise_buffer.copy()
-            self.q_ch_dac_inl_dnl_noise_buffer_save = self.q_ch_dac_inl_dnl_noise_buffer.copy()
+            self._i_ch_dac_inl_dnl_noise_buffer_save = self.i_ch_dac_inl_dnl_noise_buffer.copy()
+            self._q_ch_dac_inl_dnl_noise_buffer_save = self.q_ch_dac_inl_dnl_noise_buffer.copy()
         else:
-            self.i_ch_dac_inl_dnl_noise_buffer_save = None
-            self.q_ch_dac_inl_dnl_noise_buffer_save = None
+            self._i_ch_dac_inl_dnl_noise_buffer_save = None
+            self._q_ch_dac_inl_dnl_noise_buffer_save = None
         self._i_ch_rng_state_save = deepcopy(self._i_ch_generator.bit_generator.state)
         self._q_ch_rng_state_save = deepcopy(self._q_ch_generator.bit_generator.state)
 
     def restore_state(self):
-        if self.i_ch_dac_inl_dnl_noise_buffer_save is not None and self.q_ch_dac_inl_dnl_noise_buffer_save is not None:
-            self.i_ch_dac_inl_dnl_noise_buffer = self.i_ch_dac_inl_dnl_noise_buffer_save.copy()
-            self.q_ch_dac_inl_dnl_noise_buffer = self.q_ch_dac_inl_dnl_noise_buffer_save.copy()
+        if (self._i_ch_dac_inl_dnl_noise_buffer_save is not None and
+           self._q_ch_dac_inl_dnl_noise_buffer_save is not None):
+            self.i_ch_dac_inl_dnl_noise_buffer = self._i_ch_dac_inl_dnl_noise_buffer_save.copy()
+            self.q_ch_dac_inl_dnl_noise_buffer = self._q_ch_dac_inl_dnl_noise_buffer_save.copy()
         else:
             self.i_ch_dac_inl_dnl_noise_buffer = None
             self.q_ch_dac_inl_dnl_noise_buffer = None
@@ -144,8 +145,8 @@ class RealisticTETRADAC:
 
         self.i_ch_dac_inl_dnl_noise_buffer = None
         self.q_ch_dac_inl_dnl_noise_buffer = None
-        self.i_ch_dac_inl_dnl_noise_buffer_save = None
-        self.q_ch_dac_inl_dnl_noise_buffer_save = None
+        self._i_ch_dac_inl_dnl_noise_buffer_save = None
+        self._q_ch_dac_inl_dnl_noise_buffer_save = None
 
     def _dac_conversion(self, i_ch: NDArray[int64],
                         q_ch: NDArray[int64],

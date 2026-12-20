@@ -18,8 +18,6 @@ import src.tetraphymac.simulation_streaming as tetraStream
 from src.tetraphymac.simulation_streaming import BurstBlock
 from src.tetraphymac.tx_rx_utilities import NUMBER_OF_FRACTIONAL_BITS
 
-np.random.seed(10)
-
 def spectrum_db(x, Fs, n=131072):
     x = np.asarray(x)
     X = np.fft.fftshift(np.fft.fft(x, n=n))
@@ -336,11 +334,11 @@ def main():
     # Create and force calibration for real and ideal transmitter objects
     tx_real = tetraTx.RealTransmitter(ss)
     tx_real.force_calibration()
-    tx_ideal = tetraTx.RealTransmitter(ss)
+    tx_ideal = tetraTx.IdealTransmitter(ss)
     tx_ideal.force_calibration()
 
     # Generate logical channels for traffic and control subslot bursts
-    pkt_traffic_ch = tetraLch.TCH_4_8(n=4, seed_seq=ss)
+    pkt_traffic_ch = tetraLch.TCH_4_8(n=1, seed_seq=ss)
     pkt_control_ch = tetraLch.SCH_HU(seed_seq=ss)
 
     # Spin up a  burststreambuilder to help with scheduling and generating `BurstBlocks`
@@ -352,6 +350,14 @@ def main():
                                     continuous_with_prior_blocks=False,
                                     forced_scheduling=True,
                                     fill_empty_channels=True)
+    start_time = tetraPhy.TDMATime(absolute_counter=3)
+    tetra_streamer.schedule_bursts(burst_type=tetraPhy.ControlUplink,
+                                input_logical_ch=([pkt_control_ch],),
+                                start_time=start_time,
+                                ms_adj_slot_ramp_bypass=True,
+                                continuous_with_prior_blocks=False,
+                                forced_scheduling=True,
+                                fill_empty_channels=True)
 
     # Get the scheduled burst and print out the metadata
     burst_list = tetra_streamer.get_scheduled_bursts(return_all_future_bursts=True, increment_time_on_call=False)
@@ -363,27 +369,20 @@ def main():
 
     # Transmit the real and ideal bursts
     lookahead = 30*640
-    burst_test_2 = tx_ideal.transmit_burst(burst_list_2, 'ALL', lookahead, repeatable=False, debug_return_stage='dsp')
-    burst_test = tx_real.transmit_burst(burst_list[:3], 'ALL', lookahead, repeatable=False, debug_return_stage='dsp')
-    assert burst_list[0].has_samples
-    assert burst_list[1].has_samples
-    assert burst_list[1].has_lookahead
-    assert not burst_list[2].has_samples
-    assert not burst_list[3].has_samples
-    assert tx_real.previous_tx_burst.end_time == burst_list[1].end_time
-    assert tx_real.previous_tx_burst.stream_position == burst_list[1].stream_position
+    burst_test_2 = tx_ideal.transmit_burst(burst_list_2, 'ALL', lookahead, repeatable=False, debug_return_stage='baseband')
+    burst_list = tx_real.transmit_burst(burst_list, 'ALL', lookahead, repeatable=False, debug_return_stage='baseband')
+    plot_burst_blocks(burst_test_2, burst_list, sample_rate_division=1, include_lookahead=True)
 
-    burst_test = tx_real.transmit_burst(burst_list, 'ALL', lookahead, repeatable=False, debug_return_stage='dsp')
-    assert burst_list[2].has_samples
-    assert burst_list[3].has_samples
-    assert tx_real.previous_tx_burst.end_time == burst_list[3].end_time
-    for index in range(4):
-        i_ref, q_ref = burst_list_2[index].samples
-        i_test, q_test = burst_list[index].samples
+    burst_1 = burst_list[0]
+    results_dict = tetraMeas.tx_acpr_measurement(burst_1.samples, burst_1.sn_0_sample_index * 640, burst_1.sn_max_sample_index * 640,
+                                                 sample_rate=Fs2)
+    print(results_dict)
+    results_dict = tetraMeas.tx_wideband_noise_measurement(burst_1.samples, burst_1.sn_0_sample_index * 640, burst_1.sn_max_sample_index * 640,
+                                                           sample_rate=Fs2)
+    print(results_dict)
+    tetraMeas.psd_welch(burst_1.samples, burst_1.sn_0_sample_index * 640, burst_1.sn_max_sample_index * 640,
+                        sample_rate=Fs2)
 
-        assert np.array_equal(i_ref, i_test), f"I mismatch at burst {index}"
-        assert np.array_equal(q_ref, q_test), f"Q mismatch at burst {index}"
-    plot_burst_blocks(burst_test_2, burst_list, sample_rate_division=10, include_lookahead=True)
 
 def test_all_continuation_lookahead_reservation():
     ss = np.random.SeedSequence(12345)
@@ -486,9 +485,11 @@ def test_null_subslot_lookahead_agreeance_one_v_all_mode():
     lookahead = 30*640
     burst_returns: list[list[BurstBlock]] = []
     for index, burst in enumerate(burst_list_2):
-        burst_t = tx_ideal.transmit_burst(burst_list_2, 'ONE_BURST', tx_lookahead_samples=lookahead, repeatable=False)
+        burst_t = tx_ideal.transmit_burst(burst_list_2, 'ONE_BURST', tx_lookahead_samples=lookahead, repeatable=False,
+                                          debug_return_stage='dsp')
         burst_returns.append(burst_t)
-    burst_test = tx_real.transmit_burst(burst_list, 'ALL', None, repeatable=False)
+    burst_test = tx_real.transmit_burst(burst_list, 'ALL', None, repeatable=False,
+                                        debug_return_stage='dsp')
 
     # 1st burst
     i_all, q_all = burst_test[0].samples
@@ -594,9 +595,10 @@ def test_discontinuous_all_v_one_and_lookahead_agreeance():
     # Transmit the real and ideal bursts
     lookahead = 30*640
     for index, burst in enumerate(burst_list_2):
-        _ = tx_ideal.transmit_burst(burst_list_2, 'ONE_BURST', tx_lookahead_samples=lookahead, repeatable=False)
+        _ = tx_ideal.transmit_burst(burst_list_2, 'ONE_BURST', tx_lookahead_samples=lookahead, repeatable=False,
+                                    debug_return_stage='dsp')
 
-    _ = tx_real.transmit_burst(burst_list, 'ALL', None, repeatable=False)
+    _ = tx_real.transmit_burst(burst_list, 'ALL', None, repeatable=False, debug_return_stage='dsp')
 
     assert len(burst_list) == len(burst_list_2) == 4
 
@@ -681,13 +683,13 @@ def test_discontinuous_request_lookahead_agreeance():
     assert burst_list_2[0].lookahead_samples is not None
     print(f"Remaining Lookahead: {burst_list_2[0].lookahead_samples[0].size}")
     print(f"Requested lookahead at: {lookahead/10}")
-    print(f"Digital group delay at full rate: {tx_ideal.baseband_stage_delay_output_rate}")
-    print(f"Analog group delay at full rate: {tx_ideal.analog_reconstruction_delay_output_rate/10}")
-    sum_lookahead = (lookahead/10 + (tx_ideal.baseband_stage_delay_output_rate)
-                        + (tx_ideal.analog_reconstruction_delay_output_rate/10))
+    print(f"Digital group delay at full rate: {tx_ideal.baseband_stage_delay_at_output_rate}")
+    print(f"Analog group delay at full rate: {tx_ideal.analog_reconstruction_delay_at_output_rate/10}")
+    sum_lookahead = (lookahead/10 + (tx_ideal.baseband_stage_delay_at_output_rate)
+                        + (tx_ideal.analog_reconstruction_delay_at_output_rate/10))
     print(f"Sum of requested lookahead: {sum_lookahead}")
     print(f"Ceiling of division by upsampling rate: {np.ceil(sum_lookahead/64)}")
-    remain = (np.ceil(sum_lookahead/64) * 64) - (tx_ideal.baseband_stage_delay_output_rate)
+    remain = (np.ceil(sum_lookahead/64) * 64) - (tx_ideal.baseband_stage_delay_at_output_rate)
     print(f"Reaming lookahead, subtracting digital group delay: {remain}")
     assert int(np.ceil(remain)) == (burst_list_2[0].lookahead_samples[0].size)
 
@@ -737,8 +739,8 @@ def test_lookahead_agreeance():
     burst_list_2 = copy.deepcopy(burst_list)
 
     # Transmit the real and ideal bursts:
-    _ = tx_ideal.transmit_burst(burst_list_2, 'ONE_BURST', None, repeatable=False)
-    _ = tx_real.transmit_burst(burst_list, 'ALL', None, repeatable=False)
+    _ = tx_ideal.transmit_burst(burst_list_2, 'ONE_BURST', None, repeatable=False, debug_return_stage='dsp')
+    _ = tx_real.transmit_burst(burst_list, 'ALL', None, repeatable=False, debug_return_stage='dsp')
 
     assert len(burst_list) == len(burst_list_2) == 4
     # 1. Compare the first transmitted burst
@@ -798,9 +800,9 @@ def test_all_one_burst_numerical_match():
 
     # Transmit the real and ideal bursts
     for index, burst in enumerate(burst_list_2):
-        _ = tx_ideal.transmit_burst(burst_list_2, 'ONE_BURST', None, repeatable=False)
+        _ = tx_ideal.transmit_burst(burst_list_2, 'ONE_BURST', None, repeatable=False, debug_return_stage='dsp')
 
-    _ = tx_real.transmit_burst(burst_list, 'ALL', None, repeatable=False)
+    _ = tx_real.transmit_burst(burst_list, 'ALL', None, repeatable=False, debug_return_stage='dsp')
 
     assert len(burst_list) == len(burst_list_2) == 4
 
